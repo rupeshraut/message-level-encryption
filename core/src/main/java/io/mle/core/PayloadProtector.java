@@ -4,6 +4,8 @@ import com.nimbusds.jose.EncryptionMethod;
 import com.nimbusds.jose.JWEAlgorithm;
 import com.nimbusds.jose.JWSAlgorithm;
 import io.mle.core.key.KeyProvider;
+import io.mle.core.route.Destination;
+import io.mle.core.route.Routes;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Map;
@@ -70,6 +72,82 @@ public interface PayloadProtector {
         throw new MleException(MleException.Reason.UNPROTECTED_PAYLOAD, "Inbound payload is not a JOSE object");
     }
 
+    // ---------------------------------------------------------------- per destination
+    //
+    // Transports call these with the Kafka topic, JMS destination or URL of each message, so one
+    // application can talk to several partners. The defaults ignore the destination, which keeps
+    // custom PayloadProtector implementations working; the built-in one applies its Routes.
+
+    /** Routes this protector applies. Empty unless configured with {@link Builder#routes}. */
+    default Routes routes() {
+        return Routes.none();
+    }
+
+    /** Global switch AND the route's own switch for {@code destination}. */
+    default boolean isEnabled(Destination destination) {
+        return isEnabled();
+    }
+
+    /** The route's inbound policy for {@code destination}; OPTIONAL when the route is switched off. */
+    default InboundPolicy inboundPolicy(Destination destination) {
+        return inboundPolicy();
+    }
+
+    /** Protects for {@code destination}: encrypts to the partner key of its route (or the default key). */
+    default String protect(Destination destination, byte[] payload) {
+        return protect(destination, payload, Map.of());
+    }
+
+    default String protect(Destination destination, byte[] payload, Map<String, Object> headers) {
+        return protect(payload, headers);
+    }
+
+    /**
+     * Encrypts to the peer key {@code recipientKeyId} (from the partner registry), whatever the
+     * configured default. {@code null} means the default key.
+     */
+    default String protectFor(String recipientKeyId, byte[] payload, Map<String, Object> headers) {
+        if (recipientKeyId == null) {
+            return protect(payload, headers);
+        }
+        throw new UnsupportedOperationException(getClass().getName() + " cannot encrypt to a chosen key");
+    }
+
+    /**
+     * Unprotects a payload received on {@code destination} and checks its signer against the route's
+     * allow-list ({@link io.mle.core.route.Route#acceptFrom}); a signer not on it is rejected with
+     * reason {@code SENDER_NOT_ALLOWED}.
+     */
+    default UnprotectedPayload unprotectWithHeaders(Destination destination, String jose) {
+        return unprotectWithHeaders(jose);
+    }
+
+    /** {@link #acceptInbound(String)} with the destination's route (policy and sender allow-list). */
+    default UnprotectedPayload acceptInbound(Destination destination, String value) {
+        if (looksLikeJose(value)) {
+            return unprotectWithHeaders(destination, value);
+        }
+        if (inboundPolicy(destination) == InboundPolicy.OPTIONAL) {
+            byte[] raw = value == null ? new byte[0] : value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            return new UnprotectedPayload(raw, Map.of(), null, false, false);
+        }
+        throw new MleException(MleException.Reason.UNPROTECTED_PAYLOAD, "Inbound payload is not a JOSE object");
+    }
+
+    /**
+     * Protects a reply to {@code request} (for example a REST response), encrypting it to the key of
+     * whoever signed the request. See {@link Routes} for how that key is found. {@code request} may be
+     * {@code null} (a bodiless request), in which case the route of {@code destination} decides.
+     */
+    default String protectReply(Destination destination, UnprotectedPayload request, byte[] payload) {
+        return protectReply(destination, request, payload, Map.of());
+    }
+
+    default String protectReply(Destination destination, UnprotectedPayload request, byte[] payload,
+                                Map<String, Object> headers) {
+        return protect(destination, payload, headers);
+    }
+
     /**
      * Cheap structural check (no crypto) for whether {@code value} looks like a JWS or JWE compact
      * serialization. Interceptors use it with {@link InboundPolicy#OPTIONAL}.
@@ -102,6 +180,7 @@ public interface PayloadProtector {
         Duration clockSkew = Duration.ofSeconds(60);
         ReplayCache replayCache;
         Clock clock = Clock.systemUTC();
+        Routes routes = Routes.none();
 
         private Builder() {
         }
@@ -196,6 +275,15 @@ public interface PayloadProtector {
          */
         public Builder replayCache(ReplayCache replayCache) {
             this.replayCache = replayCache;
+            return this;
+        }
+
+        /**
+         * Per-destination partner keys, sender allow-lists and switches, for applications that talk to
+         * several partners. Destinations without a route use the defaults. Defaults to no routes.
+         */
+        public Builder routes(Routes routes) {
+            this.routes = Objects.requireNonNull(routes, "routes");
             return this;
         }
 

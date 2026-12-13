@@ -27,7 +27,9 @@ public class MleException extends RuntimeException {
         /** The message timestamp ({@code iat}) is missing, too old or too far in the future. */
         EXPIRED,
         /** The message id ({@code jti}) was already accepted: a replay. */
-        REPLAYED
+        REPLAYED,
+        /** The message is valid, but its signer is not on the allow-list of the route it arrived on. */
+        SENDER_NOT_ALLOWED
     }
 
     private final Reason reason;

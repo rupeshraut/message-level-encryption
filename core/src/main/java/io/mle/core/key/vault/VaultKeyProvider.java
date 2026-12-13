@@ -24,7 +24,9 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Expected secret layout (default field names, configurable): one secret with a field
  * {@code own-jwks} holding this application's private JWKS and a field {@code peer-jwks} holding
- * the peer's public JWKS. Each field may be a JSON string or a JSON object. The peer keys may
+ * the peer's public JWKS. With several partners, {@code peer-jwks} is the partner registry: it holds
+ * every partner's public keys, each with its own kid, and routes pick one per destination.
+ * Each field may be a JSON string or a JSON object. The peer keys may
  * live in a separate secret ({@link Builder#peerSecretPath}).
  *
  * <p>Secrets are cached and re-read after {@link Builder#refreshInterval} (default 5 minutes), so
@@ -77,6 +79,11 @@ public final class VaultKeyProvider implements KeyProvider {
     }
 
     @Override
+    public JWK encryptionKey(String kid) {
+        return delegate.encryptionKey(kid);
+    }
+
+    @Override
     public JWK verificationKey(JWSHeader header) {
         return delegate.verificationKey(header);
     }
@@ -98,8 +105,9 @@ public final class VaultKeyProvider implements KeyProvider {
         private final Duration ttl;
         private final Clock clock;
         private final boolean publicOnly;
-        private JWKSet value;
-        private Instant expires = Instant.MIN;
+        private volatile JWKSet value;
+        private volatile Instant expires = Instant.MIN;
+        private final java.util.concurrent.locks.ReentrantLock refreshing = new java.util.concurrent.locks.ReentrantLock();
 
         CachedSet(String path, String field, Duration ttl, Clock clock, boolean publicOnly) {
             this.path = path;
@@ -109,24 +117,43 @@ public final class VaultKeyProvider implements KeyProvider {
             this.publicOnly = publicOnly;
         }
 
-        synchronized JWKSet get() {
-            if (value != null && clock.instant().isBefore(expires)) {
-                return value;
+        /**
+         * Lock-free while the keys are fresh. When they expire, one thread reloads from Vault and the
+         * others keep using the previous keys meanwhile; only the very first load makes callers wait.
+         */
+        JWKSet get() {
+            JWKSet current = value;
+            if (current != null && clock.instant().isBefore(expires)) {
+                return current;
+            }
+            if (current != null) {
+                if (!refreshing.tryLock()) {
+                    return current;
+                }
+            } else {
+                refreshing.lock();
             }
             try {
-                value = load();
-                expires = clock.instant().plus(ttl);
-            } catch (MleException e) {
-                if (value == null) {
-                    throw e;
+                if (value != null && clock.instant().isBefore(expires)) {
+                    return value;
                 }
-                log.warn("Refreshing keys from Vault {}/{} failed, keeping previous keys: {}", mount, path, e.getMessage());
-                expires = clock.instant().plus(ttl.dividedBy(10));
+                try {
+                    value = load();
+                    expires = clock.instant().plus(ttl);
+                } catch (MleException e) {
+                    if (value == null) {
+                        throw e;
+                    }
+                    log.warn("Refreshing keys from Vault {}/{} failed, keeping previous keys: {}", mount, path, e.getMessage());
+                    expires = clock.instant().plus(ttl.dividedBy(10));
+                }
+                return value;
+            } finally {
+                refreshing.unlock();
             }
-            return value;
         }
 
-        synchronized void invalidate() {
+        void invalidate() {
             expires = Instant.MIN;
         }
 

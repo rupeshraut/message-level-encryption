@@ -115,6 +115,40 @@ public final class KeyProviders {
         return JwkSetKeyProvider.builder().ownKeys(own).peerKeys(own).build();
     }
 
+    /**
+     * A hub application and several partners, for multi-partner tests. Every party gets a signing and
+     * an encryption key named {@code <name>-sig-t1} and {@code <name>-enc-t1} (the mle-keytool naming).
+     * The hub's peer set is the registry of all partners' public keys; each partner's peer set holds the
+     * hub's public keys. Without a default {@code encryptionKeyId}, the hub must route to pick a
+     * partner. For tests and demos only.
+     *
+     * @return providers by party name, the hub included
+     */
+    public static java.util.Map<String, KeyProvider> generateTestNetwork(String hub, String... partners) {
+        java.util.Map<String, List<JWK>> own = new java.util.LinkedHashMap<>();
+        for (String name : prepend(hub, partners)) {
+            own.put(name, List.of(rsa(name + "-sig-t1", KeyUse.SIGNATURE), rsa(name + "-enc-t1", KeyUse.ENCRYPTION)));
+        }
+        java.util.Map<String, KeyProvider> out = new java.util.LinkedHashMap<>();
+        java.util.List<JWK> registry = new java.util.ArrayList<>();
+        for (String p : partners) {
+            own.get(p).forEach(k -> registry.add(k.toPublicJWK()));
+        }
+        out.put(hub, JwkSetKeyProvider.builder().ownKeys(new JWKSet(own.get(hub))).peerKeys(new JWKSet(registry)).build());
+        JWKSet hubPublic = new JWKSet(own.get(hub)).toPublicJWKSet();
+        for (String p : partners) {
+            out.put(p, JwkSetKeyProvider.builder().ownKeys(new JWKSet(own.get(p))).peerKeys(hubPublic).build());
+        }
+        return java.util.Collections.unmodifiableMap(out);
+    }
+
+    private static List<String> prepend(String first, String... rest) {
+        java.util.List<String> all = new java.util.ArrayList<>();
+        all.add(first);
+        all.addAll(List.of(rest));
+        return all;
+    }
+
     /** Sender and receiver key providers produced by {@link #generateTestParties()}. */
     public record TestParties(KeyProvider alice, KeyProvider bob) {
     }

@@ -33,6 +33,9 @@ import com.nimbusds.jose.jwk.OctetSequenceKey;
 import com.nimbusds.jose.jwk.RSAKey;
 import io.mle.core.MleException.Reason;
 import io.mle.core.key.KeyProvider;
+import io.mle.core.route.Destination;
+import io.mle.core.route.Route;
+import io.mle.core.route.Routes;
 import java.text.ParseException;
 import java.time.Clock;
 import java.time.Duration;
@@ -41,6 +44,7 @@ import java.util.LinkedHashMap;
 import java.util.UUID;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import org.slf4j.Logger;
@@ -74,6 +78,8 @@ final class JosePayloadProtector implements PayloadProtector {
     private final Duration skew;
     private final ReplayCache replayCache;
     private final Clock clock;
+    private final Routes routes;
+    private final CryptoCache crypto = new CryptoCache();
 
     JosePayloadProtector(PayloadProtector.Builder b) {
         this.keys = b.keyProvider;
@@ -90,6 +96,7 @@ final class JosePayloadProtector implements PayloadProtector {
         this.skew = b.clockSkew;
         this.replayCache = b.replayCache;
         this.clock = b.clock;
+        this.routes = b.routes;
     }
 
     @Override
@@ -107,10 +114,81 @@ final class JosePayloadProtector implements PayloadProtector {
         return mode;
     }
 
+    @Override
+    public Routes routes() {
+        return routes;
+    }
+
+    // ----------------------------------------------------------------- routing
+
+    @Override
+    public boolean isEnabled(Destination destination) {
+        return isEnabled() && routes.resolve(destination).map(Route::isEnabled).orElse(true);
+    }
+
+    @Override
+    public InboundPolicy inboundPolicy(Destination destination) {
+        Optional<Route> route = routes.resolve(destination);
+        if (route.isPresent() && !route.get().isEnabled()) {
+            return InboundPolicy.OPTIONAL; // a switched-off route accepts clear payloads
+        }
+        return route.map(Route::inboundPolicyOverride).orElse(inboundPolicy);
+    }
+
+    @Override
+    public String protect(Destination destination, byte[] payload, Map<String, Object> headers) {
+        return protectFor(routes.resolve(destination).map(Route::encryptToKeyId).orElse(null), payload, headers);
+    }
+
+    @Override
+    public UnprotectedPayload unprotectWithHeaders(Destination destination, String jose) {
+        UnprotectedPayload result = unprotectWithHeaders(jose);
+        Optional<Route> route = routes.resolve(destination);
+        if (route.isPresent() && !route.get().accepts(result.signerKeyId())) {
+            throw new MleException(Reason.SENDER_NOT_ALLOWED, "Signer '" + result.signerKeyId()
+                    + "' is not allowed on " + destination + " (accepts " + route.get().acceptFromPatterns() + ")");
+        }
+        return result;
+    }
+
+    @Override
+    public String protectReply(Destination destination, UnprotectedPayload request, byte[] payload,
+                               Map<String, Object> headers) {
+        return protectFor(replyKeyId(destination, request), payload, headers);
+    }
+
+    /** Explicit mapping, then -sig- to -enc- derivation (if that key exists), then the route, then the default. */
+    String replyKeyId(Destination destination, UnprotectedPayload request) {
+        String signer = request == null ? null : request.signerKeyId();
+        String kid = routes.explicitReplyKey(signer);
+        if (kid != null) {
+            return kid;
+        }
+        String derived = routes.derivedReplyKey(signer);
+        if (derived != null && hasPeerEncryptionKey(derived)) {
+            return derived;
+        }
+        return routes.resolve(destination).map(Route::encryptToKeyId).orElse(null);
+    }
+
+    private boolean hasPeerEncryptionKey(String kid) {
+        try {
+            keys.encryptionKey(kid);
+            return true;
+        } catch (MleException e) {
+            return false;
+        }
+    }
+
     // ---------------------------------------------------------------- outbound
 
     @Override
     public String protect(byte[] payload, Map<String, Object> headers) {
+        return protectFor(null, payload, headers);
+    }
+
+    @Override
+    public String protectFor(String recipientKeyId, byte[] payload, Map<String, Object> headers) {
         Objects.requireNonNull(payload, "payload");
         Objects.requireNonNull(headers, "headers");
         rejectRegisteredNames(headers);
@@ -119,8 +197,9 @@ final class JosePayloadProtector implements PayloadProtector {
         withReplayFields.put(MESSAGE_ID, UUID.randomUUID().toString());
         return switch (mode) {
             case SIGN_ONLY -> sign(payload, withReplayFields);
-            case ENCRYPT_ONLY -> encrypt(new Payload(payload), null, withReplayFields);
-            case SIGN_THEN_ENCRYPT -> encrypt(new Payload(sign(payload, withReplayFields)), NESTED_CONTENT_TYPE, Map.of());
+            case ENCRYPT_ONLY -> encrypt(new Payload(payload), null, withReplayFields, recipientKeyId);
+            case SIGN_THEN_ENCRYPT ->
+                    encrypt(new Payload(sign(payload, withReplayFields)), NESTED_CONTENT_TYPE, Map.of(), recipientKeyId);
         };
     }
 
@@ -133,15 +212,15 @@ final class JosePayloadProtector implements PayloadProtector {
                 .build();
         JWSObject jws = new JWSObject(header, new Payload(payload));
         try {
-            jws.sign(signer(key));
+            jws.sign(crypto.get("sign", alg.getName(), key, JosePayloadProtector::signer));
         } catch (JOSEException e) {
             throw new MleException(Reason.PROTECTION_FAILED, "Signing with " + alg + " failed: " + e.getMessage(), e);
         }
         return jws.serialize();
     }
 
-    private String encrypt(Payload payload, String contentType, Map<String, Object> headers) {
-        JWK key = keys.encryptionKey();
+    private String encrypt(Payload payload, String contentType, Map<String, Object> headers, String recipientKeyId) {
+        JWK key = recipientKeyId == null ? keys.encryptionKey() : keys.encryptionKey(recipientKeyId);
         JWEAlgorithm alg = jweAlgorithm != null ? jweAlgorithm : Algorithms.defaultJweAlgorithm(key);
         JWEHeader header = new JWEHeader.Builder(alg, encryptionMethod)
                 .keyID(key.getKeyID())
@@ -150,7 +229,7 @@ final class JosePayloadProtector implements PayloadProtector {
                 .build();
         JWEObject jwe = new JWEObject(header, payload);
         try {
-            jwe.encrypt(encrypter(key, alg));
+            jwe.encrypt(crypto.get("encrypt", alg.getName(), key, k -> encrypter(k, alg)));
         } catch (JOSEException e) {
             throw new MleException(Reason.PROTECTION_FAILED,
                     "Encryption with " + alg + "/" + encryptionMethod + " failed: " + e.getMessage(), e);
@@ -212,7 +291,8 @@ final class JosePayloadProtector implements PayloadProtector {
         }
         JWK key = keys.decryptionKey(header);
         try {
-            jwe.decrypt(decrypter(key, header.getAlgorithm()));
+            jwe.decrypt(crypto.get("decrypt", header.getAlgorithm().getName(), key,
+                    k -> decrypter(k, header.getAlgorithm())));
         } catch (JOSEException e) {
             throw new MleException(Reason.DECRYPTION_FAILED, "JWE decryption failed: " + e.getMessage(), e);
         }
@@ -233,7 +313,7 @@ final class JosePayloadProtector implements PayloadProtector {
         JWK key = keys.verificationKey(header);
         boolean valid;
         try {
-            valid = jws.verify(verifier(key));
+            valid = jws.verify(crypto.get("verify", "", key, JosePayloadProtector::verifier));
         } catch (JOSEException e) {
             throw new MleException(Reason.SIGNATURE_INVALID, "JWS verification failed: " + e.getMessage(), e);
         }
@@ -245,6 +325,10 @@ final class JosePayloadProtector implements PayloadProtector {
     }
 
     // ----------------------------------------------------------------- helpers
+
+    int cachedCryptoObjects() {
+        return crypto.size();
+    }
 
     /** Checks iat against the age window and jti against the replay cache. Runs only after signature/decryption checks. */
     private UnprotectedPayload checkFreshness(UnprotectedPayload result) {
