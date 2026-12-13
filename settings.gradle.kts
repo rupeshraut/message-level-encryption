@@ -8,3 +8,9 @@ listOf("core", "spring", "rest", "mq", "kafka", "keytool")
 dependencyResolutionManagement {
     repositories { mavenCentral() }
 }
+
+// JMH benchmarks are opt-in so the normal build never resolves or runs them:
+//   ./gradlew -Pbenchmarks :benchmarks:jmh
+if (providers.gradleProperty("benchmarks").isPresent) {
+    include("benchmarks")
+}

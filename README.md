@@ -15,6 +15,8 @@ module works with or without Spring.
 
 Build: `./gradlew build` (JDK 17 or newer).
 
+Benchmarks (JMH, opt-in, not part of the normal build): `./gradlew -Pbenchmarks :benchmarks:jmh`. See [benchmarks](benchmarks/README.md).
+
 ## Documentation
 
 - [core](core/README.md): `PayloadProtector`, key providers, Vault, replay protection
