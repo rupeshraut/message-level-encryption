@@ -42,6 +42,13 @@ public final class MleKafkaConfig {
     public static final String KEY_HEADER = "mle-key-protected";
     public static final String HEADER_VALUE = "jose";
 
+    /**
+     * Consumer-side record header that {@link MleDeserializer} adds when the topic's route records message
+     * ids only after processing: the id still to record. Any such header arriving from the broker is
+     * removed first. See {@link MleKafkaReplay}.
+     */
+    public static final String PENDING_REPLAY_HEADER = "mle-replay-pending";
+
     private MleKafkaConfig() {}
 
     @SuppressWarnings("unchecked")

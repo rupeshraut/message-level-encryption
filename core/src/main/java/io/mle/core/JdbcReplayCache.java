@@ -94,6 +94,25 @@ public final class JdbcReplayCache implements ReplayCache {
         }
     }
 
+    @Override
+    public boolean isSeen(String messageId) {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement("SELECT 1 FROM " + table + " WHERE jti = ? AND expires_at >= ?")) {
+            ps.setString(1, messageId);
+            ps.setLong(2, clock.millis());
+            try (var rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Replay store unavailable: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public boolean supportsLookup() {
+        return true;
+    }
+
     private boolean insert(Connection c, String id, long expires) throws SQLException {
         try (PreparedStatement ps = c.prepareStatement("INSERT INTO " + table + " (jti, expires_at) VALUES (?, ?)")) {
             ps.setString(1, id);

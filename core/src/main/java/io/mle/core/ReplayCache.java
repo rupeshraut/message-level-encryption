@@ -21,4 +21,17 @@ public interface ReplayCache {
      * @param expiresAt after this instant the id may be forgotten
      */
     boolean markIfFirstSeen(String messageId, Instant expiresAt);
+
+    /**
+     * Whether {@code messageId} was recorded and has not expired, without recording it. Used with
+     * {@link DuplicateMarking#AFTER_PROCESSING}. Only available when {@link #supportsLookup()} is true.
+     */
+    default boolean isSeen(String messageId) {
+        throw new UnsupportedOperationException(getClass().getName() + " cannot look up ids without recording them");
+    }
+
+    /** Whether {@link #isSeen(String)} is implemented. */
+    default boolean supportsLookup() {
+        return false;
+    }
 }

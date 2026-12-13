@@ -2,6 +2,8 @@ package io.mle.jms;
 
 import io.mle.core.InboundPolicy;
 import io.mle.core.PayloadProtector;
+import io.mle.core.PendingReplayMark;
+import io.mle.core.UnprotectedPayload;
 import io.mle.core.route.Destination;
 import jakarta.jms.Queue;
 import jakarta.jms.Topic;
@@ -85,8 +87,24 @@ public final class MleJmsCodec {
         m.setStringProperty(PROPERTY, PROPERTY_VALUE);
     }
 
-    /** Verifies/decrypts a received message body in place. Rejects clear bodies under REQUIRED policy. */
+    /**
+     * Verifies/decrypts a received message body in place. Rejects clear bodies under REQUIRED policy.
+     * A message id still to be recorded ({@code DuplicateMarking.AFTER_PROCESSING}) is recorded right away;
+     * the connection-factory wrapper uses {@link #unprotectDeferred} instead and records it on commit
+     * or when the listener returns.
+     */
     public Message unprotect(Message m) throws JMSException {
+        PendingReplayMark mark = unprotectDeferred(m);
+        protector.confirmProcessed(mark);
+        return m;
+    }
+
+    /**
+     * Like {@link #unprotect(Message)}, but returns the message id still to be recorded (or {@code null})
+     * instead of recording it. Pass it to {@code protector().confirmProcessed(mark)} once the message
+     * was processed successfully.
+     */
+    public PendingReplayMark unprotectDeferred(Message m) throws JMSException {
         if (m == null) {
             return null;
         }
@@ -95,21 +113,21 @@ public final class MleJmsCodec {
         if (m instanceof TextMessage t) {
             String text = t.getText();
             if (text != null && (marked || PayloadProtector.looksLikeJose(text))) {
-                byte[] plain = decrypt(text, m, d);
+                UnprotectedPayload result = decrypt(text, m, d);
                 t.clearBody();
-                t.setText(new String(plain, StandardCharsets.UTF_8));
-                return m;
+                t.setText(new String(result.payload(), StandardCharsets.UTF_8));
+                return result.pendingMark();
             }
         } else if (m instanceof BytesMessage b) {
             b.reset();
             byte[] body = readAll(b);
             String text = new String(body, StandardCharsets.US_ASCII);
             if (marked || PayloadProtector.looksLikeJose(text)) {
-                byte[] plain = decrypt(text, m, d);
+                UnprotectedPayload result = decrypt(text, m, d);
                 b.clearBody();
-                b.writeBytes(plain);
+                b.writeBytes(result.payload());
                 b.reset(); // back to read-only mode, as the application expects
-                return m;
+                return result.pendingMark();
             }
             b.reset();
         }
@@ -117,12 +135,12 @@ public final class MleJmsCodec {
             throw new JMSException("Unprotected message " + m.getJMSMessageID()
                     + " rejected (inbound policy REQUIRED)");
         }
-        return m;
+        return null;
     }
 
-    private byte[] decrypt(String jose, Message m, Destination d) throws JMSException {
+    private UnprotectedPayload decrypt(String jose, Message m, Destination d) throws JMSException {
         try {
-            return protector.unprotectWithHeaders(d, jose).payload();
+            return protector.unprotectWithHeaders(d, jose);
         } catch (RuntimeException e) {
             JMSException je = new JMSException("Cannot verify/decrypt message " + m.getJMSMessageID() + ": " + e.getMessage());
             je.initCause(e);

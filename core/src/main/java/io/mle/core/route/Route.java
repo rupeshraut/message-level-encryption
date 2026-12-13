@@ -1,5 +1,6 @@
 package io.mle.core.route;
 
+import io.mle.core.DuplicateMarking;
 import io.mle.core.InboundPolicy;
 import java.time.Duration;
 import java.util.Arrays;
@@ -32,9 +33,11 @@ public final class Route {
     private final InboundPolicy inboundPolicy;
     private final Duration maxMessageAge;
     private final Boolean detectDuplicates;
+    private final DuplicateMarking duplicateMarking;
 
     private Route(Destination.Kind kind, String pattern, String encryptTo, List<String> acceptFrom, boolean enabled,
-                  InboundPolicy inboundPolicy, Duration maxMessageAge, Boolean detectDuplicates) {
+                  InboundPolicy inboundPolicy, Duration maxMessageAge, Boolean detectDuplicates,
+                  DuplicateMarking duplicateMarking) {
         this.kind = Objects.requireNonNull(kind, "kind");
         this.pattern = Objects.requireNonNull(pattern, "pattern");
         this.regex = Glob.compile(pattern);
@@ -48,10 +51,11 @@ public final class Route {
         }
         this.maxMessageAge = maxMessageAge;
         this.detectDuplicates = detectDuplicates;
+        this.duplicateMarking = duplicateMarking;
     }
 
     public static Route of(Destination.Kind kind, String pattern) {
-        return new Route(kind, pattern, null, List.of(), true, null, null, null);
+        return new Route(kind, pattern, null, List.of(), true, null, null, null, null);
     }
 
     public static Route kafkaTopic(String pattern) {
@@ -78,7 +82,7 @@ public final class Route {
 
     /** kid of the partner's public encryption key that outbound payloads on this route are encrypted to. */
     public Route encryptTo(String kid) {
-        return new Route(kind, pattern, kid, acceptFrom, enabled, inboundPolicy, maxMessageAge, detectDuplicates);
+        return new Route(kind, pattern, kid, acceptFrom, enabled, inboundPolicy, maxMessageAge, detectDuplicates, duplicateMarking);
     }
 
     /**
@@ -91,7 +95,7 @@ public final class Route {
     }
 
     public Route acceptFrom(List<String> kidPatterns) {
-        return new Route(kind, pattern, encryptTo, kidPatterns, enabled, inboundPolicy, maxMessageAge, detectDuplicates);
+        return new Route(kind, pattern, encryptTo, kidPatterns, enabled, inboundPolicy, maxMessageAge, detectDuplicates, duplicateMarking);
     }
 
     /**
@@ -99,12 +103,12 @@ public final class Route {
      * clear inbound payloads are accepted; protected inbound payloads are still decrypted.
      */
     public Route enabled(boolean enabled) {
-        return new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxMessageAge, detectDuplicates);
+        return new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxMessageAge, detectDuplicates, duplicateMarking);
     }
 
     /** Overrides the protector's inbound policy for this route. {@code null} keeps the global one. */
     public Route inboundPolicy(InboundPolicy policy) {
-        return new Route(kind, pattern, encryptTo, acceptFrom, enabled, policy, maxMessageAge, detectDuplicates);
+        return new Route(kind, pattern, encryptTo, acceptFrom, enabled, policy, maxMessageAge, detectDuplicates, duplicateMarking);
     }
 
     /**
@@ -114,7 +118,7 @@ public final class Route {
      * {@link Duration#ZERO} to turn the age check off there. {@code null} keeps the global window.
      */
     public Route maxMessageAge(Duration maxAge) {
-        return new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxAge, detectDuplicates);
+        return new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxAge, detectDuplicates, duplicateMarking);
     }
 
     /**
@@ -124,7 +128,16 @@ public final class Route {
      * the acknowledge) carries the same {@code jti} and is rejected as {@code REPLAYED}.
      */
     public Route detectDuplicates(Boolean detect) {
-        return new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxMessageAge, detect);
+        return new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxMessageAge, detect, duplicateMarking);
+    }
+
+    /**
+     * When the duplicate check records ids on this route. {@link DuplicateMarking#AFTER_PROCESSING}
+     * suits Kafka and MQ: the id is recorded only once the listener succeeded, so a redelivery after a
+     * crash is accepted. {@code null} keeps the protector's setting (ON_RECEIVE by default).
+     */
+    public Route duplicateMarking(DuplicateMarking marking) {
+        return new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxMessageAge, detectDuplicates, marking);
     }
 
     public boolean matches(Destination destination) {
@@ -178,6 +191,11 @@ public final class Route {
         return maxMessageAge;
     }
 
+    /** Duplicate marking override, or {@code null}. */
+    public DuplicateMarking duplicateMarkingOverride() {
+        return duplicateMarking;
+    }
+
     /** Duplicate check override, or {@code null}. */
     public Boolean detectDuplicatesOverride() {
         return detectDuplicates;
@@ -189,6 +207,7 @@ public final class Route {
                 + (acceptFrom.isEmpty() ? "" : " accept " + acceptFrom) + (enabled ? "" : " disabled")
                 + (inboundPolicy != null ? " inbound " + inboundPolicy : "")
                 + (maxMessageAge != null ? " max-age " + maxMessageAge : "")
-                + (detectDuplicates != null ? " duplicates " + detectDuplicates : "") + "]";
+                + (detectDuplicates != null ? " duplicates " + detectDuplicates : "")
+                + (duplicateMarking != null ? " marking " + duplicateMarking : "") + "]";
     }
 }

@@ -79,6 +79,7 @@ final class JosePayloadProtector implements PayloadProtector {
     private final ReplayCache replayCache;
     private final Duration duplicateRetention;
     private final boolean detectDuplicates;
+    private final DuplicateMarking duplicateMarking;
     private final Clock clock;
     private final Routes routes;
     private final CryptoCache crypto = new CryptoCache();
@@ -99,6 +100,7 @@ final class JosePayloadProtector implements PayloadProtector {
         this.replayCache = b.replayCache;
         this.duplicateRetention = b.duplicateRetention;
         this.detectDuplicates = b.detectDuplicates != null ? b.detectDuplicates : b.replayCache != null;
+        this.duplicateMarking = b.duplicateMarking;
         this.clock = b.clock;
         this.routes = b.routes;
     }
@@ -181,6 +183,17 @@ final class JosePayloadProtector implements PayloadProtector {
             return true;
         } catch (MleException e) {
             return false;
+        }
+    }
+
+    @Override
+    public void confirmProcessed(PendingReplayMark mark) {
+        if (mark == null || replayCache == null) {
+            return;
+        }
+        if (!replayCache.markIfFirstSeen(mark.messageId(), mark.expiresAt())) {
+            log.warn("Message id {} was processed more than once (two consumers handled it at the same time)",
+                    mark.messageId());
         }
     }
 
@@ -345,7 +358,11 @@ final class JosePayloadProtector implements PayloadProtector {
     private UnprotectedPayload checkFreshness(UnprotectedPayload result, Route route) {
         Duration age = maxAge;
         boolean duplicates = detectDuplicates;
+        DuplicateMarking marking = duplicateMarking;
         if (route != null) {
+            if (route.duplicateMarkingOverride() != null) {
+                marking = route.duplicateMarkingOverride();
+            }
             if (route.maxMessageAgeOverride() != null) {
                 age = route.maxMessageAgeOverride().isZero() ? null : route.maxMessageAgeOverride();
             }
@@ -379,6 +396,13 @@ final class JosePayloadProtector implements PayloadProtector {
             }
             // Without an age window, ids are kept for the retention period (default 7 days).
             Instant keepUntil = expiresAt != null ? expiresAt : now.plus(duplicateRetention);
+            if (marking == DuplicateMarking.AFTER_PROCESSING) {
+                // Check only; the id is recorded by confirmProcessed once the listener succeeded.
+                if (replayCache.isSeen(id)) {
+                    throw new MleException(Reason.REPLAYED, "Message id " + id + " was already processed");
+                }
+                return result.withPendingMark(new PendingReplayMark(id, keepUntil));
+            }
             if (!replayCache.markIfFirstSeen(id, keepUntil)) {
                 throw new MleException(Reason.REPLAYED, "Message id " + id + " was already received");
             }

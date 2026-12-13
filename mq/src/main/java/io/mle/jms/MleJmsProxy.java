@@ -38,11 +38,60 @@ final class MleJmsProxy implements InvocationHandler {
     private final MleJmsCodec codec;
     /** For JMSProducer only: the real context that created it, used to build messages from bodies. */
     private final JMSContext context;
+    /** For Session, JMSContext and their consumers: message ids waiting for commit (AFTER_PROCESSING routes). */
+    private final ReplayState replay;
 
-    private MleJmsProxy(Object target, MleJmsCodec codec, JMSContext context) {
+    private MleJmsProxy(Object target, MleJmsCodec codec, JMSContext context, ReplayState replay) {
         this.target = target;
         this.codec = codec;
         this.context = context;
+        this.replay = replay;
+    }
+
+    /**
+     * Message ids of one session that pass the duplicate check but are recorded only once processing
+     * succeeded. In a transacted session (or a JMSContext in CLIENT_ACKNOWLEDGE) that is the commit
+     * (or acknowledge); a rollback or recover drops them, so the redelivery is accepted. Otherwise the
+     * message is acknowledged on receive, or after onMessage returns, and the id is recorded then.
+     */
+    static final class ReplayState {
+        final boolean holdUntilCommit;
+        final boolean ackOnContextAcknowledge;
+        private final java.util.List<io.mle.core.PendingReplayMark> pending = new java.util.ArrayList<>();
+
+        ReplayState(boolean transacted, boolean contextClientAck) {
+            this.holdUntilCommit = transacted || contextClientAck;
+            this.ackOnContextAcknowledge = contextClientAck;
+        }
+
+        synchronized void add(io.mle.core.PendingReplayMark mark) {
+            pending.add(mark);
+        }
+
+        synchronized void remove(io.mle.core.PendingReplayMark mark) {
+            pending.remove(mark);
+        }
+
+        synchronized java.util.List<io.mle.core.PendingReplayMark> drain() {
+            java.util.List<io.mle.core.PendingReplayMark> out = java.util.List.copyOf(pending);
+            pending.clear();
+            return out;
+        }
+    }
+
+    private static ReplayState stateFor(Object o) {
+        try {
+            if (o instanceof JMSContext c) {
+                int mode = c.getSessionMode();
+                return new ReplayState(mode == JMSContext.SESSION_TRANSACTED, mode == JMSContext.CLIENT_ACKNOWLEDGE);
+            }
+            if (o instanceof Session s) {
+                return new ReplayState(s.getTransacted(), false);
+            }
+        } catch (JMSException | RuntimeException e) {
+            // fall through: record ids on receive
+        }
+        return new ReplayState(false, false);
     }
 
     static boolean isWrapped(Object o) {
@@ -54,6 +103,10 @@ final class MleJmsProxy implements InvocationHandler {
     }
 
     static Object wrap(Object target, MleJmsCodec codec, JMSContext context) {
+        return wrap(target, codec, context, null);
+    }
+
+    static Object wrap(Object target, MleJmsCodec codec, JMSContext context, ReplayState replay) {
         if (target == null || isWrapped(target)) {
             return target;
         }
@@ -68,7 +121,8 @@ final class MleJmsProxy implements InvocationHandler {
         Class<?>[] visible = interfaces.stream()
                 .filter(i -> Modifier.isPublic(i.getModifiers()) && visibleFrom(i, loader))
                 .toArray(Class<?>[]::new);
-        return Proxy.newProxyInstance(cl, visible, new MleJmsProxy(target, codec, context));
+        return Proxy.newProxyInstance(cl, visible, new MleJmsProxy(target, codec, context,
+                replay != null ? replay : (target instanceof Session || target instanceof JMSContext ? stateFor(target) : null)));
     }
 
     private static void collect(Class<?> c, Set<Class<?>> out) {
@@ -134,10 +188,23 @@ final class MleJmsProxy implements InvocationHandler {
             throw e.getCause();
         }
 
+        // ---- message ids of AFTER_PROCESSING routes: record on commit, drop on rollback ----
+        if (replay != null && (target instanceof Session || target instanceof JMSContext)) {
+            switch (name) {
+                case "commit" -> replay.drain().forEach(codec.protector()::confirmProcessed);
+                case "acknowledge" -> {
+                    if (replay.ackOnContextAcknowledge) replay.drain().forEach(codec.protector()::confirmProcessed);
+                }
+                case "rollback", "recover", "close" -> replay.drain();
+                default -> { }
+            }
+        }
+
         // ---- inbound ----
         if (result instanceof Message m && name.startsWith("receive")) {
             if (target instanceof MessageConsumer) {
-                return codec.unprotect(m);
+                received(codec.unprotectDeferred(m));
+                return m;
             }
             if (target instanceof JMSConsumer) {
                 return unprotectRuntime(m);
@@ -151,7 +218,8 @@ final class MleJmsProxy implements InvocationHandler {
         if (result != null && method.getReturnType() != void.class && isWrappable(result)) {
             JMSContext ctx = result instanceof JMSProducer
                     ? (target instanceof JMSContext jc ? jc : context) : null;
-            return wrap(result, codec, ctx);
+            ReplayState childState = (result instanceof MessageConsumer || result instanceof JMSConsumer) ? replay : null;
+            return wrap(result, codec, ctx, childState);
         }
         return result;
     }
@@ -189,12 +257,23 @@ final class MleJmsProxy implements InvocationHandler {
 
     private MessageListener unprotectingListener(MessageListener l) {
         if (l instanceof UnprotectingListener) return l;
-        return new UnprotectingListener(l, codec);
+        return new UnprotectingListener(l, codec, replay);
+    }
+
+    /** A message handed over by receive(): record now unless the session commits later. */
+    private void received(io.mle.core.PendingReplayMark mark) {
+        if (mark == null) return;
+        if (replay != null && replay.holdUntilCommit) {
+            replay.add(mark);
+        } else {
+            codec.protector().confirmProcessed(mark); // acknowledged on receive
+        }
     }
 
     private Message unprotectRuntime(Message m) {
         try {
-            return codec.unprotect(m);
+            received(codec.unprotectDeferred(m));
+            return m;
         } catch (JMSException e) {
             throw runtime(e);
         }
@@ -204,16 +283,30 @@ final class MleJmsProxy implements InvocationHandler {
         return new JMSRuntimeException(e.getMessage(), e.getErrorCode(), e);
     }
 
-    private record UnprotectingListener(MessageListener delegate, MleJmsCodec codec) implements MessageListener {
+    private record UnprotectingListener(MessageListener delegate, MleJmsCodec codec, ReplayState replay)
+            implements MessageListener {
         @Override
         public void onMessage(Message message) {
+            io.mle.core.PendingReplayMark mark;
             try {
-                codec.unprotect(message);
+                mark = codec.unprotectDeferred(message);
             } catch (JMSException e) {
                 // Thrown so the provider redelivers / dead-letters instead of handing over ciphertext.
                 throw runtime(e);
             }
-            delegate.onMessage(message);
+            boolean hold = mark != null && replay != null && replay.holdUntilCommit;
+            if (hold) {
+                replay.add(mark); // before onMessage: the listener may commit inside it
+            }
+            try {
+                delegate.onMessage(message);
+            } catch (RuntimeException | Error e) {
+                if (hold) replay.remove(mark);
+                throw e;
+            }
+            if (mark != null && !hold) {
+                codec.protector().confirmProcessed(mark); // acknowledged when onMessage returns
+            }
         }
     }
 }

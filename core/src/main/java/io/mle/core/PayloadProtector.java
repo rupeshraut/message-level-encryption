@@ -122,6 +122,14 @@ public interface PayloadProtector {
         return unprotectWithHeaders(jose);
     }
 
+    /**
+     * Records the message id of a payload whose route marks ids only after processing
+     * ({@link DuplicateMarking#AFTER_PROCESSING}). Call it when the listener has finished
+     * successfully; the Kafka and JMS integrations do it for you. No-op for {@code null}.
+     */
+    default void confirmProcessed(PendingReplayMark mark) {
+    }
+
     /** {@link #acceptInbound(String)} with the destination's route (policy and sender allow-list). */
     default UnprotectedPayload acceptInbound(Destination destination, String value) {
         if (looksLikeJose(value)) {
@@ -181,6 +189,7 @@ public interface PayloadProtector {
         ReplayCache replayCache;
         Duration duplicateRetention = Duration.ofDays(7);
         Boolean detectDuplicates;
+        DuplicateMarking duplicateMarking = DuplicateMarking.ON_RECEIVE;
         Clock clock = Clock.systemUTC();
         Routes routes = Routes.none();
 
@@ -293,6 +302,15 @@ public interface PayloadProtector {
         }
 
         /**
+         * When the duplicate check records ids, for destinations whose route does not say. Defaults to
+         * {@link DuplicateMarking#ON_RECEIVE}.
+         */
+        public Builder duplicateMarking(DuplicateMarking marking) {
+            this.duplicateMarking = Objects.requireNonNull(marking, "marking");
+            return this;
+        }
+
+        /**
          * How long message ids are remembered where no age window applies (age check off globally or on
          * a route). Should cover how late a message can legitimately arrive, e.g. the topic retention.
          * Defaults to 7 days.
@@ -323,6 +341,12 @@ public interface PayloadProtector {
         public PayloadProtector build() {
             if (replayCache == null && Boolean.TRUE.equals(detectDuplicates)) {
                 throw new IllegalStateException("detectDuplicates needs a replayCache");
+            }
+            boolean deferred = duplicateMarking == DuplicateMarking.AFTER_PROCESSING
+                    || routes.routes().stream().anyMatch(r -> r.duplicateMarkingOverride() == DuplicateMarking.AFTER_PROCESSING);
+            if (deferred && replayCache != null && !replayCache.supportsLookup()) {
+                throw new IllegalStateException("DuplicateMarking.AFTER_PROCESSING needs a ReplayCache that supports isSeen; "
+                        + replayCache.getClass().getName() + " does not");
             }
             if (replayCache == null) {
                 for (io.mle.core.route.Route r : routes.routes()) {

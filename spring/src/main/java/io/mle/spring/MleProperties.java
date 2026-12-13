@@ -89,6 +89,15 @@ public class MleProperties {
         /** Overrides mle.replay.detect-duplicates for this route (shared store via mle.replay.store). */
         private Boolean detectDuplicates;
 
+        /**
+         * When ids are recorded on this route: on-receive, or after-processing (Kafka listener success,
+         * JMS commit), so a redelivery after a consumer crash is accepted. Overrides mle.replay.duplicate-marking.
+         */
+        private io.mle.core.DuplicateMarking duplicateMarking;
+
+        public io.mle.core.DuplicateMarking getDuplicateMarking() { return duplicateMarking; }
+        public void setDuplicateMarking(io.mle.core.DuplicateMarking duplicateMarking) { this.duplicateMarking = duplicateMarking; }
+
         public java.time.Duration getMaxMessageAge() { return maxMessageAge; }
         public void setMaxMessageAge(java.time.Duration maxMessageAge) { this.maxMessageAge = maxMessageAge; }
         public Boolean getDetectDuplicates() { return detectDuplicates; }
@@ -186,6 +195,12 @@ public class MleProperties {
          * redis (the app's StringRedisTemplate). A ReplayCache bean of the app wins over all three.
          */
         private Store store = Store.IN_MEMORY;
+
+        /** When message ids are recorded where a route does not say: on-receive or after-processing. */
+        private io.mle.core.DuplicateMarking duplicateMarking = io.mle.core.DuplicateMarking.ON_RECEIVE;
+
+        public io.mle.core.DuplicateMarking getDuplicateMarking() { return duplicateMarking; }
+        public void setDuplicateMarking(io.mle.core.DuplicateMarking duplicateMarking) { this.duplicateMarking = duplicateMarking; }
 
         private final Jdbc jdbc = new Jdbc();
 

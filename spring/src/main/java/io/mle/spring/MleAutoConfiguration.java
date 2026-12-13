@@ -65,7 +65,8 @@ public class MleAutoConfiguration {
                     .enabled(spec.isEnabled())
                     .inboundPolicy(spec.getInboundPolicy())
                     .maxMessageAge(spec.getMaxMessageAge())
-                    .detectDuplicates(spec.getDetectDuplicates());
+                    .detectDuplicates(spec.getDetectDuplicates())
+                    .duplicateMarking(spec.getDuplicateMarking());
             b.route(route);
         }
         for (MleProperties.ReplyKey k : properties.getReply().getKeys()) {
@@ -112,7 +113,8 @@ public class MleAutoConfiguration {
         if (replay.isDetectDuplicates() || routeWantsDuplicates) {
             builder.replayCache(replayCache.getIfAvailable(InMemoryReplayCache::new))
                     .detectDuplicates(replay.isDetectDuplicates())
-                    .duplicateRetention(replay.getDuplicateRetention());
+                    .duplicateRetention(replay.getDuplicateRetention())
+                    .duplicateMarking(replay.getDuplicateMarking());
         }
         if (hasText(properties.getJwsAlgorithm())) {
             builder.jwsAlgorithm(JWSAlgorithm.parse(properties.getJwsAlgorithm()));
@@ -160,6 +162,7 @@ public class MleAutoConfiguration {
             }
             return new SetIfAbsentReplayCache(
                     (key, ttl) -> Boolean.TRUE.equals(template.opsForValue().setIfAbsent(key, "1", ttl)),
+                    key -> Boolean.TRUE.equals(template.hasKey(key)),
                     properties.getReplay().getRedis().getKeyPrefix(), java.time.Clock.systemUTC());
         }
     }

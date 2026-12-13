@@ -84,9 +84,13 @@ mle:
     - match: { jms-queue: "ORDERS.*" }
       max-message-age: 7d
       detect-duplicates: true
+      duplicate-marking: after-processing
 ```
 
-Trade-off of `detect-duplicates` on a broker: a message redelivered after a consumer crash (deserialized,
-not yet committed or acknowledged) carries the same `jti` and is rejected as `REPLAYED`. The
-listener's exception makes the provider redeliver it and then move it to the backout or dead-message queue; check whether the first attempt
-finished before reprocessing it. See [docs/multi-partner.md](../docs/multi-partner.md#message-age-and-duplicates-per-route).
+Set `duplicate-marking: after-processing` on those routes so a message redelivered after a consumer
+crash or rollback is accepted again. The wrapper checks the `jti` on receive and records it when
+processing succeeded: on `commit()` in a transacted session (Spring `DefaultMessageListenerContainer`
+with `sessionTransacted=true`, the usual IBM MQ setup), on `acknowledge()` of a CLIENT_ACKNOWLEDGE
+`JMSContext`, or when `onMessage` returns for a non-transacted listener. A rollback drops it. In other
+acknowledge modes the message is acknowledged on receive, so the id is recorded then.
+See [docs/multi-partner.md](../docs/multi-partner.md#message-age-and-duplicates-per-route).

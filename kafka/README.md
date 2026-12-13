@@ -78,9 +78,14 @@ mle:
     - match: { kafka-topic: "orders.*" }
       max-message-age: 7d
       detect-duplicates: true
+      duplicate-marking: after-processing
 ```
 
-Trade-off of `detect-duplicates` on a broker: a message redelivered after a consumer crash (deserialized,
-not yet committed or acknowledged) carries the same `jti` and is rejected as `REPLAYED`. With
-`ErrorHandlingDeserializer` it goes to the DLT rather than being lost; check whether the first attempt
-finished before reprocessing it. See [docs/multi-partner.md](../docs/multi-partner.md#message-age-and-duplicates-per-route).
+Set `duplicate-marking: after-processing` on those routes so a message redelivered after a consumer
+crash is accepted again: the deserializer only checks the `jti` and leaves it in the record header
+`mle-replay-pending`, and the id is recorded when the listener succeeds. With Spring Kafka this is
+automatic (a record and batch interceptor is added to listener container factories, next to your own).
+With the plain consumer, call `new MleKafkaReplay(protector).confirmProcessed(record)` after handling
+each record, before committing. A crash after success but before the offset commit still redelivers a
+recorded id, which is then rejected as `REPLAYED` and goes to the DLT.
+See [docs/multi-partner.md](../docs/multi-partner.md#message-age-and-duplicates-per-route).

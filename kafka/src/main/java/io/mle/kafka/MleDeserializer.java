@@ -2,6 +2,7 @@ package io.mle.kafka;
 
 import io.mle.core.InboundPolicy;
 import io.mle.core.PayloadProtector;
+import io.mle.core.UnprotectedPayload;
 import io.mle.core.route.Destination;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
@@ -24,6 +25,10 @@ import org.apache.kafka.common.serialization.Deserializer;
  *   <li>Per topic, the protector's routes can restrict which partner signing keys are accepted
  *       ({@code payments.response} only from {@code payments-sig-*}), override the inbound policy, or
  *       switch the topic off.</li>
+ *   <li>When the topic's route records message ids only after processing
+ *       ({@code DuplicateMarking.AFTER_PROCESSING}), the id is left in the record header
+ *       {@value MleKafkaConfig#PENDING_REPLAY_HEADER}; {@link MleKafkaReplay} records it once the
+ *       listener succeeded.</li>
  * </ul>
  * Failures throw {@link SerializationException}; wrap this in Spring Kafka's
  * {@code ErrorHandlingDeserializer} to route poison records to a DLT instead of blocking the partition.
@@ -82,10 +87,22 @@ public class MleDeserializer<T> implements Deserializer<T> {
             marked = h != null && MleKafkaConfig.HEADER_VALUE.equals(new String(h.value(), StandardCharsets.US_ASCII));
         }
         Destination destination = Destination.kafkaTopic(topic);
+        if (headers != null && !isKey) {
+            headers.remove(MleKafkaConfig.PENDING_REPLAY_HEADER); // only we may set it
+        }
         String text = (marked || looksAscii(data)) ? new String(data, StandardCharsets.US_ASCII) : null;
         if (marked || PayloadProtector.looksLikeJose(text)) {
             try {
-                return protector.unprotectWithHeaders(destination, text).payload();
+                UnprotectedPayload result = protector.unprotectWithHeaders(destination, text);
+                if (result.pendingMark() != null) {
+                    if (headers != null) {
+                        headers.add(MleKafkaConfig.PENDING_REPLAY_HEADER,
+                                result.pendingMark().encode().getBytes(StandardCharsets.US_ASCII));
+                    } else {
+                        protector.confirmProcessed(result.pendingMark()); // nowhere to carry it: record now
+                    }
+                }
+                return result.payload();
             } catch (RuntimeException e) {
                 throw new SerializationException("Cannot verify/decrypt record from topic " + topic, e);
             }

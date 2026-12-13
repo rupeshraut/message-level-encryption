@@ -17,7 +17,7 @@ partner has its own key pair, so the JWE and the sender checks must be specific 
     the registry could post to any topic. Others are rejected with reason `SENDER_NOT_ALLOWED`;
   - `enabled`: per-destination switch on top of `mle.enabled` (off sends in clear and accepts clear);
   - `inbound-policy`: per-destination `required` / `optional`;
-  - `max-message-age`, `detect-duplicates`: per-destination replay protection (below).
+  - `max-message-age`, `detect-duplicates`, `duplicate-marking`: per-destination replay protection (below).
 
 Destinations without a route use the defaults (`keys.encryption-key-id`, any registered sender), so a
 single-partner setup keeps working with no change. With several partners in the registry and no default
@@ -53,6 +53,7 @@ mle:
     - match: { kafka-topic: "orders.*" }          # read late on purpose: long window + shared jti check
       max-message-age: 7d
       detect-duplicates: true
+      duplicate-marking: after-processing
   reply:
     derive-from-signer-kid: true                  # default
     keys:                                         # optional explicit mappings, checked first
@@ -124,6 +125,7 @@ Per route:
 | `max-message-age: 0` | no age check on this route |
 | `detect-duplicates: true` | reject a `jti` seen before, using `mle.replay.store` |
 | `detect-duplicates: false` | no duplicate check here, even if `mle.replay.detect-duplicates` is on |
+| `duplicate-marking: after-processing` | check the `jti` on receive, record it only when processing succeeded (Kafka listener success, JMS commit) |
 
 Ids are kept until the message's window ends, or for `mle.replay.duplicate-retention` (default 7 days)
 on routes without an age check. Stores (`mle.replay.store`):
@@ -136,10 +138,24 @@ on routes without an age check. Stores (`mle.replay.store`):
   `spring-data-redis`). Without Spring, pass any client's set-if-absent call to `SetIfAbsentReplayCache`.
 - A `ReplayCache` bean of the app wins over all three.
 
-A store that is down fails the message (it is not accepted unchecked). On a broker, a message redelivered
-after a consumer crash carries the same `jti` and is rejected as `REPLAYED`: with Spring Kafka's
-`ErrorHandlingDeserializer` it lands on the DLT, so give the DLT route `detect-duplicates: false` and check
-whether the first attempt finished before reprocessing.
+A store that is down fails the message (it is not accepted unchecked).
+
+**When ids are recorded.** `on-receive` (default) records the `jti` in one atomic step while
+decrypting: right for REST, where a retry is a new message. On a broker that would reject a message
+redelivered after a consumer crash, so Kafka and MQ routes should use `after-processing`: the `jti` is
+only checked while decrypting and recorded once processing succeeded.
+
+- Kafka: `MleDeserializer` leaves the id in the record header `mle-replay-pending` (a header with that
+  name from the broker is removed first). Spring Kafka records it through `MleReplayInterceptor`, added
+  automatically to listener container factories; plain consumers call `MleKafkaReplay.confirmProcessed(record)`.
+- JMS: recorded on `commit()` of a transacted session, `acknowledge()` of a CLIENT_ACKNOWLEDGE
+  `JMSContext`, or when `onMessage` returns; dropped on rollback.
+- Needs a store that can look an id up without recording it: in-memory, JDBC, and Redis through
+  `StringRedisTemplate` all can.
+- Check and record are two steps, so two consumers handling the same id at the same moment could both
+  pass. On Kafka a partition has one consumer, which makes this rare; the second record logs a warning.
+- A crash after success but before the offset commit or acknowledge still redelivers an id that was
+  recorded: it is rejected as `REPLAYED` and, with `ErrorHandlingDeserializer`, lands on the DLT.
 
 ## Efficiency
 
