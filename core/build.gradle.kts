@@ -1,0 +1,9 @@
+plugins { id("mle.java-library") }
+
+description = "Framework-agnostic JWS/JWE payload protection built on Nimbus JOSE+JWT"
+
+dependencies {
+    api(libs.nimbus.jose.jwt)
+    implementation(libs.slf4j.api)
+    testRuntimeOnly(libs.slf4j.simple)
+}

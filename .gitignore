@@ -1,0 +1,24 @@
+# Gradle
+.gradle/
+build/
+buildSrc/.gradle/
+buildSrc/build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+.vscode/
+*.swp
+.DS_Store
+
+# Keys and secrets: never commit
+keys/
+*.p12
+*.pfx
+*.jks
+*.key
+*-key.pem
+*.jwks.json
+*.jwks
+.env

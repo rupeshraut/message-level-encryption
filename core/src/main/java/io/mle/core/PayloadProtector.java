@@ -1,0 +1,224 @@
+package io.mle.core;
+
+import com.nimbusds.jose.EncryptionMethod;
+import com.nimbusds.jose.JWEAlgorithm;
+import com.nimbusds.jose.JWSAlgorithm;
+import io.mle.core.key.KeyProvider;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.function.BooleanSupplier;
+import java.util.regex.Pattern;
+
+/**
+ * Protects payloads with JWS and/or JWE (compact serialization) and reverses it. This is the
+ * single entry point that the REST, MQ and Kafka interceptors use. It has no framework
+ * dependencies; build one with {@link #builder()}. Instances are immutable and thread-safe.
+ *
+ * <p>Enable/disable: {@link #isEnabled()} is the global switch. {@code protect} and
+ * {@code unprotect} always do the work when called directly; interceptors must check
+ * {@code isEnabled()} first and pass payloads through untouched when it returns false.
+ */
+public interface PayloadProtector {
+
+    /** Whether interceptors should protect and unprotect payloads right now. */
+    boolean isEnabled();
+
+    /** How interceptors treat inbound payloads that are not JOSE objects. */
+    InboundPolicy inboundPolicy();
+
+    /** What {@link #protect(byte[])} produces. */
+    ProtectionMode mode();
+
+    /** Protects {@code payload} according to {@link #mode()} and returns the JOSE compact string. */
+    default String protect(byte[] payload) {
+        return protect(payload, Map.of());
+    }
+
+    /**
+     * Protects {@code payload} and adds {@code headers} as custom JOSE header parameters. With
+     * {@link ProtectionMode#SIGN_THEN_ENCRYPT} they go into the inner, encrypted JWS header, so
+     * they are signed and confidential. Registered names such as {@code alg} or {@code kid}, and the
+     * replay protection names {@code iat} and {@code jti}, are rejected.
+     */
+    String protect(byte[] payload, Map<String, Object> headers);
+
+    /** Verifies and/or decrypts {@code jose} and returns the original payload bytes. */
+    default byte[] unprotect(String jose) {
+        return unprotectWithHeaders(jose).payload();
+    }
+
+    /** Like {@link #unprotect(String)} but also returns custom headers and the signer's key id. */
+    UnprotectedPayload unprotectWithHeaders(String jose);
+
+    /**
+     * Applies {@link #inboundPolicy()} and then unprotects. Payloads that do not look like JOSE
+     * are returned as UTF-8 bytes (with {@code signed} and {@code encrypted} false) under
+     * {@link InboundPolicy#OPTIONAL}, and rejected with reason {@code UNPROTECTED_PAYLOAD} under
+     * {@link InboundPolicy#REQUIRED}. Does not look at {@link #isEnabled()}.
+     */
+    default UnprotectedPayload acceptInbound(String value) {
+        if (looksLikeJose(value)) {
+            return unprotectWithHeaders(value);
+        }
+        if (inboundPolicy() == InboundPolicy.OPTIONAL) {
+            byte[] raw = value == null ? new byte[0] : value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            return new UnprotectedPayload(raw, Map.of(), null, false, false);
+        }
+        throw new MleException(MleException.Reason.UNPROTECTED_PAYLOAD, "Inbound payload is not a JOSE object");
+    }
+
+    /**
+     * Cheap structural check (no crypto) for whether {@code value} looks like a JWS or JWE compact
+     * serialization. Interceptors use it with {@link InboundPolicy#OPTIONAL}.
+     */
+    static boolean looksLikeJose(String value) {
+        if (value == null) {
+            return false;
+        }
+        String s = value.strip();
+        return s.startsWith("eyJ") && JoseShape.COMPACT.matcher(s).matches();
+    }
+
+    static Builder builder() {
+        return new Builder();
+    }
+
+    /** Builder for the default Nimbus-based implementation. */
+    final class Builder {
+        KeyProvider keyProvider;
+        ProtectionMode mode = ProtectionMode.SIGN_THEN_ENCRYPT;
+        BooleanSupplier enabled = () -> true;
+        InboundPolicy inboundPolicy = InboundPolicy.REQUIRED;
+        JWSAlgorithm jwsAlgorithm;
+        JWEAlgorithm jweAlgorithm;
+        EncryptionMethod encryptionMethod = EncryptionMethod.A256GCM;
+        Set<JWSAlgorithm> allowedJwsAlgorithms = Algorithms.DEFAULT_ALLOWED_JWS;
+        Set<JWEAlgorithm> allowedJweAlgorithms = Algorithms.DEFAULT_ALLOWED_JWE;
+        Set<EncryptionMethod> allowedEncryptionMethods = Algorithms.DEFAULT_ALLOWED_ENC;
+        Duration maxMessageAge = Duration.ofMinutes(5);
+        Duration clockSkew = Duration.ofSeconds(60);
+        ReplayCache replayCache;
+        Clock clock = Clock.systemUTC();
+
+        private Builder() {
+        }
+
+        /** Where keys come from. Required. */
+        public Builder keyProvider(KeyProvider keyProvider) {
+            this.keyProvider = keyProvider;
+            return this;
+        }
+
+        /** Defaults to {@link ProtectionMode#SIGN_THEN_ENCRYPT}. Inbound payloads must use the same mode. */
+        public Builder mode(ProtectionMode mode) {
+            this.mode = Objects.requireNonNull(mode, "mode");
+            return this;
+        }
+
+        /** Fixed on/off value. Defaults to enabled. */
+        public Builder enabled(boolean enabled) {
+            this.enabled = () -> enabled;
+            return this;
+        }
+
+        /** Dynamic on/off switch, read on every {@link #isEnabled()} call; see {@link MleSwitch}. */
+        public Builder enabledWhen(BooleanSupplier enabled) {
+            this.enabled = Objects.requireNonNull(enabled, "enabled");
+            return this;
+        }
+
+        /** Defaults to {@link InboundPolicy#REQUIRED}. */
+        public Builder inboundPolicy(InboundPolicy inboundPolicy) {
+            this.inboundPolicy = Objects.requireNonNull(inboundPolicy, "inboundPolicy");
+            return this;
+        }
+
+        /** Outbound signature algorithm. When unset it is derived from the signing key (RSA: PS256, EC: ES256/384/512, oct: HS256). */
+        public Builder jwsAlgorithm(JWSAlgorithm alg) {
+            this.jwsAlgorithm = alg;
+            return this;
+        }
+
+        /** Outbound key management algorithm. When unset it is derived from the encryption key (RSA: RSA-OAEP-256, EC: ECDH-ES+A256KW, oct: A256KW). */
+        public Builder jweAlgorithm(JWEAlgorithm alg) {
+            this.jweAlgorithm = alg;
+            return this;
+        }
+
+        /** Outbound content encryption. Defaults to A256GCM. */
+        public Builder encryptionMethod(EncryptionMethod enc) {
+            this.encryptionMethod = Objects.requireNonNull(enc, "enc");
+            return this;
+        }
+
+        /** Signature algorithms accepted inbound. Defaults exclude {@code none}. */
+        public Builder allowedJwsAlgorithms(Set<JWSAlgorithm> algs) {
+            this.allowedJwsAlgorithms = Set.copyOf(algs);
+            return this;
+        }
+
+        /** Key management algorithms accepted inbound. Defaults exclude RSA1_5 and RSA-OAEP (SHA-1). */
+        public Builder allowedJweAlgorithms(Set<JWEAlgorithm> algs) {
+            this.allowedJweAlgorithms = Set.copyOf(algs);
+            return this;
+        }
+
+        /** Content encryption methods accepted inbound. */
+        public Builder allowedEncryptionMethods(Set<EncryptionMethod> encs) {
+            this.allowedEncryptionMethods = Set.copyOf(encs);
+            return this;
+        }
+
+        /**
+         * Replay protection, part 1. Outbound messages always carry {@code iat} (seconds since the
+         * epoch) and {@code jti} (random id) in the signed (or, for encrypt-only, authenticated)
+         * header. Inbound messages older than this, or without {@code iat}, are rejected with reason
+         * {@code EXPIRED}. Defaults to 5 minutes; {@code null} or zero turns the inbound check off.
+         */
+        public Builder maxMessageAge(Duration maxMessageAge) {
+            this.maxMessageAge = maxMessageAge;
+            return this;
+        }
+
+        /** Tolerance for clock differences between sender and receiver. Defaults to 60 seconds. */
+        public Builder clockSkew(Duration clockSkew) {
+            this.clockSkew = Objects.requireNonNull(clockSkew, "clockSkew");
+            return this;
+        }
+
+        /**
+         * Replay protection, part 2: rejects a {@code jti} seen before within the age window, with
+         * reason {@code REPLAYED}. Off by default; use {@link InMemoryReplayCache} for one instance
+         * or a shared implementation for several. Requires {@link #maxMessageAge}.
+         */
+        public Builder replayCache(ReplayCache replayCache) {
+            this.replayCache = replayCache;
+            return this;
+        }
+
+        /** Clock for timestamps. Mainly for tests. */
+        public Builder clock(Clock clock) {
+            this.clock = Objects.requireNonNull(clock, "clock");
+            return this;
+        }
+
+        public PayloadProtector build() {
+            if (replayCache != null && (maxMessageAge == null || maxMessageAge.isZero())) {
+                throw new IllegalStateException("replayCache needs a maxMessageAge to bound how long ids are kept");
+            }
+            Objects.requireNonNull(keyProvider, "keyProvider is required");
+            return new JosePayloadProtector(this);
+        }
+    }
+}
+
+final class JoseShape {
+    static final Pattern COMPACT =
+            Pattern.compile("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*\\.[A-Za-z0-9_-]*(\\.[A-Za-z0-9_-]*\\.[A-Za-z0-9_-]*)?");
+
+    private JoseShape() {
+    }
+}

@@ -1,0 +1,358 @@
+package io.mle.core;
+
+import com.nimbusds.jose.EncryptionMethod;
+import com.nimbusds.jose.JOSEException;
+import com.nimbusds.jose.JWEAlgorithm;
+import com.nimbusds.jose.JWEDecrypter;
+import com.nimbusds.jose.JWEEncrypter;
+import com.nimbusds.jose.JWEHeader;
+import com.nimbusds.jose.JWEObject;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.JWSObject;
+import com.nimbusds.jose.JWSSigner;
+import com.nimbusds.jose.JWSVerifier;
+import com.nimbusds.jose.Payload;
+import com.nimbusds.jose.crypto.AESDecrypter;
+import com.nimbusds.jose.crypto.AESEncrypter;
+import com.nimbusds.jose.crypto.DirectDecrypter;
+import com.nimbusds.jose.crypto.DirectEncrypter;
+import com.nimbusds.jose.crypto.ECDHDecrypter;
+import com.nimbusds.jose.crypto.ECDHEncrypter;
+import com.nimbusds.jose.crypto.ECDSASigner;
+import com.nimbusds.jose.crypto.ECDSAVerifier;
+import com.nimbusds.jose.crypto.MACSigner;
+import com.nimbusds.jose.crypto.MACVerifier;
+import com.nimbusds.jose.crypto.RSADecrypter;
+import com.nimbusds.jose.crypto.RSAEncrypter;
+import com.nimbusds.jose.crypto.RSASSASigner;
+import com.nimbusds.jose.crypto.RSASSAVerifier;
+import com.nimbusds.jose.jwk.ECKey;
+import com.nimbusds.jose.jwk.JWK;
+import com.nimbusds.jose.jwk.OctetSequenceKey;
+import com.nimbusds.jose.jwk.RSAKey;
+import io.mle.core.MleException.Reason;
+import io.mle.core.key.KeyProvider;
+import java.text.ParseException;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.UUID;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.function.BooleanSupplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/** Default {@link PayloadProtector} built on Nimbus JOSE+JWT. Create it with {@link PayloadProtector#builder()}. */
+final class JosePayloadProtector implements PayloadProtector {
+
+    private static final Logger log = LoggerFactory.getLogger(JosePayloadProtector.class);
+
+    /** Content type of a JWE whose plaintext is a compact JWS (RFC 7515 section 9.2.1). */
+    static final String NESTED_CONTENT_TYPE = "JOSE";
+
+    /** Header carrying the send time in seconds since the epoch (replay protection). */
+    static final String ISSUED_AT = "iat";
+
+    /** Header carrying a random per-message id (replay protection). */
+    static final String MESSAGE_ID = "jti";
+
+    private final KeyProvider keys;
+    private final ProtectionMode mode;
+    private final BooleanSupplier enabled;
+    private final InboundPolicy inboundPolicy;
+    private final JWSAlgorithm jwsAlgorithm;
+    private final JWEAlgorithm jweAlgorithm;
+    private final EncryptionMethod encryptionMethod;
+    private final Set<JWSAlgorithm> allowedJws;
+    private final Set<JWEAlgorithm> allowedJwe;
+    private final Set<EncryptionMethod> allowedEnc;
+    private final Duration maxAge;
+    private final Duration skew;
+    private final ReplayCache replayCache;
+    private final Clock clock;
+
+    JosePayloadProtector(PayloadProtector.Builder b) {
+        this.keys = b.keyProvider;
+        this.mode = b.mode;
+        this.enabled = b.enabled;
+        this.inboundPolicy = b.inboundPolicy;
+        this.jwsAlgorithm = b.jwsAlgorithm;
+        this.jweAlgorithm = b.jweAlgorithm;
+        this.encryptionMethod = b.encryptionMethod;
+        this.allowedJws = b.allowedJwsAlgorithms;
+        this.allowedJwe = b.allowedJweAlgorithms;
+        this.allowedEnc = b.allowedEncryptionMethods;
+        this.maxAge = b.maxMessageAge == null || b.maxMessageAge.isZero() ? null : b.maxMessageAge;
+        this.skew = b.clockSkew;
+        this.replayCache = b.replayCache;
+        this.clock = b.clock;
+    }
+
+    @Override
+    public boolean isEnabled() {
+        return enabled.getAsBoolean();
+    }
+
+    @Override
+    public InboundPolicy inboundPolicy() {
+        return inboundPolicy;
+    }
+
+    @Override
+    public ProtectionMode mode() {
+        return mode;
+    }
+
+    // ---------------------------------------------------------------- outbound
+
+    @Override
+    public String protect(byte[] payload, Map<String, Object> headers) {
+        Objects.requireNonNull(payload, "payload");
+        Objects.requireNonNull(headers, "headers");
+        rejectRegisteredNames(headers);
+        Map<String, Object> withReplayFields = new LinkedHashMap<>(headers);
+        withReplayFields.put(ISSUED_AT, clock.instant().getEpochSecond());
+        withReplayFields.put(MESSAGE_ID, UUID.randomUUID().toString());
+        return switch (mode) {
+            case SIGN_ONLY -> sign(payload, withReplayFields);
+            case ENCRYPT_ONLY -> encrypt(new Payload(payload), null, withReplayFields);
+            case SIGN_THEN_ENCRYPT -> encrypt(new Payload(sign(payload, withReplayFields)), NESTED_CONTENT_TYPE, Map.of());
+        };
+    }
+
+    private String sign(byte[] payload, Map<String, Object> headers) {
+        JWK key = keys.signingKey();
+        JWSAlgorithm alg = jwsAlgorithm != null ? jwsAlgorithm : Algorithms.defaultJwsAlgorithm(key);
+        JWSHeader header = new JWSHeader.Builder(alg)
+                .keyID(key.getKeyID())
+                .customParams(headers.isEmpty() ? null : headers)
+                .build();
+        JWSObject jws = new JWSObject(header, new Payload(payload));
+        try {
+            jws.sign(signer(key));
+        } catch (JOSEException e) {
+            throw new MleException(Reason.PROTECTION_FAILED, "Signing with " + alg + " failed: " + e.getMessage(), e);
+        }
+        return jws.serialize();
+    }
+
+    private String encrypt(Payload payload, String contentType, Map<String, Object> headers) {
+        JWK key = keys.encryptionKey();
+        JWEAlgorithm alg = jweAlgorithm != null ? jweAlgorithm : Algorithms.defaultJweAlgorithm(key);
+        JWEHeader header = new JWEHeader.Builder(alg, encryptionMethod)
+                .keyID(key.getKeyID())
+                .contentType(contentType)
+                .customParams(headers.isEmpty() ? null : headers)
+                .build();
+        JWEObject jwe = new JWEObject(header, payload);
+        try {
+            jwe.encrypt(encrypter(key, alg));
+        } catch (JOSEException e) {
+            throw new MleException(Reason.PROTECTION_FAILED,
+                    "Encryption with " + alg + "/" + encryptionMethod + " failed: " + e.getMessage(), e);
+        }
+        return jwe.serialize();
+    }
+
+    // ----------------------------------------------------------------- inbound
+
+    @Override
+    public UnprotectedPayload unprotectWithHeaders(String jose) {
+        if (jose == null || jose.isBlank()) {
+            throw new MleException(Reason.MALFORMED, "Empty JOSE input");
+        }
+        String compact = jose.strip();
+        int dots = countDots(compact);
+        try {
+            return switch (mode) {
+                case SIGN_ONLY -> {
+                    expectParts(dots, 2, "JWS");
+                    yield checkFreshness(verify(compact, false));
+                }
+                case ENCRYPT_ONLY -> {
+                    expectParts(dots, 4, "JWE");
+                    JWEObject jwe = decrypt(compact);
+                    yield checkFreshness(new UnprotectedPayload(jwe.getPayload().toBytes(),
+                            jwe.getHeader().getCustomParams(), null, false, true));
+                }
+                case SIGN_THEN_ENCRYPT -> {
+                    expectParts(dots, 4, "JWE");
+                    JWEObject jwe = decrypt(compact);
+                    String inner = jwe.getPayload().toString();
+                    if (countDots(inner) != 2) {
+                        throw new MleException(Reason.MALFORMED, "Decrypted content is not a signed JWS");
+                    }
+                    yield checkFreshness(verify(inner, true));
+                }
+            };
+        } catch (MleException e) {
+            log.debug("Unprotect failed: {} {}", e.reason(), e.getMessage());
+            throw e;
+        }
+    }
+
+    private JWEObject decrypt(String compact) {
+        JWEObject jwe;
+        try {
+            jwe = JWEObject.parse(compact);
+        } catch (ParseException e) {
+            throw new MleException(Reason.MALFORMED, "Invalid JWE: " + e.getMessage(), e);
+        }
+        JWEHeader header = jwe.getHeader();
+        if (!allowedJwe.contains(header.getAlgorithm())) {
+            throw new MleException(Reason.ALGORITHM_NOT_ALLOWED, "JWE alg " + header.getAlgorithm() + " is not allowed");
+        }
+        if (!allowedEnc.contains(header.getEncryptionMethod())) {
+            throw new MleException(Reason.ALGORITHM_NOT_ALLOWED,
+                    "JWE enc " + header.getEncryptionMethod() + " is not allowed");
+        }
+        JWK key = keys.decryptionKey(header);
+        try {
+            jwe.decrypt(decrypter(key, header.getAlgorithm()));
+        } catch (JOSEException e) {
+            throw new MleException(Reason.DECRYPTION_FAILED, "JWE decryption failed: " + e.getMessage(), e);
+        }
+        return jwe;
+    }
+
+    private UnprotectedPayload verify(String compact, boolean encrypted) {
+        JWSObject jws;
+        try {
+            jws = JWSObject.parse(compact);
+        } catch (ParseException e) {
+            throw new MleException(Reason.MALFORMED, "Invalid JWS: " + e.getMessage(), e);
+        }
+        JWSHeader header = jws.getHeader();
+        if (!allowedJws.contains(header.getAlgorithm())) {
+            throw new MleException(Reason.ALGORITHM_NOT_ALLOWED, "JWS alg " + header.getAlgorithm() + " is not allowed");
+        }
+        JWK key = keys.verificationKey(header);
+        boolean valid;
+        try {
+            valid = jws.verify(verifier(key));
+        } catch (JOSEException e) {
+            throw new MleException(Reason.SIGNATURE_INVALID, "JWS verification failed: " + e.getMessage(), e);
+        }
+        if (!valid) {
+            throw new MleException(Reason.SIGNATURE_INVALID, "JWS signature is invalid");
+        }
+        return new UnprotectedPayload(jws.getPayload().toBytes(), header.getCustomParams(), header.getKeyID(), true,
+                encrypted);
+    }
+
+    // ----------------------------------------------------------------- helpers
+
+    /** Checks iat against the age window and jti against the replay cache. Runs only after signature/decryption checks. */
+    private UnprotectedPayload checkFreshness(UnprotectedPayload result) {
+        if (maxAge == null) {
+            return result;
+        }
+        Object iatValue = result.headers().get(ISSUED_AT);
+        if (!(iatValue instanceof Number iatNumber)) {
+            throw new MleException(Reason.EXPIRED, "Message has no '" + ISSUED_AT + "' timestamp");
+        }
+        Instant issuedAt = Instant.ofEpochSecond(iatNumber.longValue());
+        Instant now = clock.instant();
+        if (issuedAt.isAfter(now.plus(skew))) {
+            throw new MleException(Reason.EXPIRED, "Message timestamp " + issuedAt + " is in the future");
+        }
+        Instant expiresAt = issuedAt.plus(maxAge).plus(skew);
+        if (now.isAfter(expiresAt)) {
+            throw new MleException(Reason.EXPIRED, "Message from " + issuedAt + " is older than " + maxAge);
+        }
+        if (replayCache != null) {
+            Object jti = result.headers().get(MESSAGE_ID);
+            if (!(jti instanceof String id) || id.isBlank()) {
+                throw new MleException(Reason.REPLAYED, "Message has no '" + MESSAGE_ID + "' id");
+            }
+            if (!replayCache.markIfFirstSeen(id, expiresAt)) {
+                throw new MleException(Reason.REPLAYED, "Message id " + id + " was already received");
+            }
+        }
+        return result;
+    }
+
+    private static void rejectRegisteredNames(Map<String, Object> headers) {
+        for (String name : headers.keySet()) {
+            if (ISSUED_AT.equals(name) || MESSAGE_ID.equals(name)
+                    || JWSHeader.getRegisteredParameterNames().contains(name)
+                    || JWEHeader.getRegisteredParameterNames().contains(name)) {
+                throw new IllegalArgumentException("'" + name + "' is a registered JOSE header and cannot be set as a custom header");
+            }
+        }
+    }
+
+    private static int countDots(String s) {
+        int n = 0;
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == '.') {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private static void expectParts(int dots, int expectedDots, String type) {
+        if (dots != expectedDots) {
+            throw new MleException(Reason.MALFORMED,
+                    "Expected a compact " + type + " with " + (expectedDots + 1) + " parts, got " + (dots + 1));
+        }
+    }
+
+    private static JWSSigner signer(JWK key) throws JOSEException {
+        if (key instanceof RSAKey rsa) {
+            return new RSASSASigner(rsa);
+        }
+        if (key instanceof ECKey ec) {
+            return new ECDSASigner(ec);
+        }
+        if (key instanceof OctetSequenceKey oct) {
+            return new MACSigner(oct);
+        }
+        throw new MleException(Reason.PROTECTION_FAILED, "Unsupported signing key type " + key.getKeyType());
+    }
+
+    private static JWSVerifier verifier(JWK key) throws JOSEException {
+        if (key instanceof RSAKey rsa) {
+            return new RSASSAVerifier(rsa);
+        }
+        if (key instanceof ECKey ec) {
+            return new ECDSAVerifier(ec);
+        }
+        if (key instanceof OctetSequenceKey oct) {
+            return new MACVerifier(oct);
+        }
+        throw new MleException(Reason.KEY_NOT_FOUND, "Unsupported verification key type " + key.getKeyType());
+    }
+
+    private static JWEEncrypter encrypter(JWK key, JWEAlgorithm alg) throws JOSEException {
+        if (key instanceof RSAKey rsa) {
+            return new RSAEncrypter(rsa);
+        }
+        if (key instanceof ECKey ec) {
+            return new ECDHEncrypter(ec);
+        }
+        if (key instanceof OctetSequenceKey oct) {
+            return JWEAlgorithm.DIR.equals(alg) ? new DirectEncrypter(oct) : new AESEncrypter(oct);
+        }
+        throw new MleException(Reason.PROTECTION_FAILED, "Unsupported encryption key type " + key.getKeyType());
+    }
+
+    private static JWEDecrypter decrypter(JWK key, JWEAlgorithm alg) throws JOSEException {
+        if (key instanceof RSAKey rsa) {
+            return new RSADecrypter(rsa);
+        }
+        if (key instanceof ECKey ec) {
+            return new ECDHDecrypter(ec);
+        }
+        if (key instanceof OctetSequenceKey oct) {
+            return JWEAlgorithm.DIR.equals(alg) ? new DirectDecrypter(oct) : new AESDecrypter(oct);
+        }
+        throw new MleException(Reason.KEY_NOT_FOUND, "Unsupported decryption key type " + key.getKeyType());
+    }
+
+}

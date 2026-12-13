@@ -1,0 +1,60 @@
+# mle-kafka
+
+Message level encryption for Kafka record values: JWS signed, then JWE encrypted, by the core `PayloadProtector`.
+
+## How it works
+
+`MleSerializer` wraps your normal serializer: it serializes the value, protects the bytes, and adds the
+header `mle-protected: jose`. `MleDeserializer` does the reverse before your normal deserializer runs.
+
+It is a serializer, not a `ProducerInterceptor`, on purpose. Kafka catches and only logs interceptor
+exceptions and then sends the original record, so a failed encryption would leak plaintext. A
+serializer failure aborts the send instead.
+
+Keys are not encrypted, because random-IV encryption would break partitioning and compaction.
+Tombstones (`null` values) stay `null`.
+
+## Without Spring
+
+```java
+props.put(VALUE_SERIALIZER_CLASS_CONFIG, MleSerializer.class);
+props.put(MleKafkaConfig.VALUE_SERIALIZER_DELEGATE, StringSerializer.class);   // your serializer
+props.put(MleKafkaConfig.PROTECTOR, protector);                                  // core PayloadProtector
+
+props.put(VALUE_DESERIALIZER_CLASS_CONFIG, MleDeserializer.class);
+props.put(MleKafkaConfig.VALUE_DESERIALIZER_DELEGATE, StringDeserializer.class);
+props.put(MleKafkaConfig.PROTECTOR, protector);
+```
+
+Or pass instances: `new KafkaProducer<>(props, new StringSerializer(), new MleSerializer<>(new StringSerializer(), protector))`.
+If you can only pass strings (properties files), set `mle.protector.supplier.class` to a `Supplier<PayloadProtector>` class.
+
+## With Spring Boot 4
+
+Add `:kafka` and `:spring`. Every Spring Kafka `DefaultKafkaProducerFactory` / `DefaultKafkaConsumerFactory`
+gets its value (de)serializer wrapped automatically; your configured (de)serializer becomes the delegate.
+If the consumer uses `ErrorHandlingDeserializer`, the decryptor goes inside it, so bad records reach
+your error handler / DLT instead of blocking the partition.
+
+| Property | Default | Meaning |
+|---|---|---|
+| `mle.enabled` | `true` | Global switch (shared spring module) |
+| `mle.kafka.enabled` | `true` | Register the Kafka wrapping at all |
+
+## On / off
+
+* Global: the core switch (`MleSwitch`, or `mle.enabled`). Off means records are sent in clear.
+* Per client: Kafka property `mle.enabled=false`, or `setEnabled(false)` on the serializer.
+* Records that arrive protected are always decrypted, even when switched off, so turning it off never
+  leaves consumers with unreadable data.
+* Records that arrive in clear are rejected when the inbound policy is `REQUIRED` and accepted when it
+  is `OPTIONAL` (use that during rollout).
+
+## Message age (replay protection)
+
+Core signs `iat` and `jti` into every message and, by default, rejects messages older than 5 minutes
+(plus 60 s clock skew) with `MleException` reason `EXPIRED`. Messaging is asynchronous: consumer lag,
+a stopped consumer or messages parked on a queue can easily exceed that. For Kafka and MQ consumers,
+raise the limit to the longest backlog you accept (`mle.replay.max-age`, or
+`PayloadProtector.Builder.maxMessageAge(Duration)`; `null`/0 turns the check off). Keep duplicate
+detection (`ReplayCache`) off for these transports, because broker redelivery would trip it.

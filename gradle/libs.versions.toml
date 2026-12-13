@@ -1,0 +1,23 @@
+# Shared version catalog. Modules: append your entries, do not reorder or remove others.
+[versions]
+nimbus = "10.11.1"
+slf4j = "2.0.17"
+junit = "5.13.4"
+assertj = "3.27.7"
+
+[libraries]
+nimbus-jose-jwt = { module = "com.nimbusds:nimbus-jose-jwt", version.ref = "nimbus" }
+slf4j-api = { module = "org.slf4j:slf4j-api", version.ref = "slf4j" }
+slf4j-simple = { module = "org.slf4j:slf4j-simple", version.ref = "slf4j" }
+junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter" }
+junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher" }
+assertj-core = { module = "org.assertj:assertj-core", version.ref = "assertj" }
+# rest module
+spring-boot-dependencies = { module = "org.springframework.boot:spring-boot-dependencies", version = "4.2.0" }
+jakarta-servlet-api = { module = "jakarta.servlet:jakarta.servlet-api", version = "6.1.0" }
+# kafka and mq modules (Spring, Kafka, Artemis and Testcontainers versions come from the Spring Boot BOM)
+ibm-mq-jakarta-client = { module = "com.ibm.mq:com.ibm.mq.jakarta.client", version = "9.4.5.1" }
+solace-jms-jakarta = { module = "com.solacesystems:sol-jms-jakarta", version = "10.30.2" }
+# keytool module
+bcpkix = { module = "org.bouncycastle:bcpkix-jdk18on", version = "1.87" }

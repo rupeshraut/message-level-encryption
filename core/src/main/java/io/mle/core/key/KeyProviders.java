@@ -1,0 +1,129 @@
+package io.mle.core.key;
+
+import com.nimbusds.jose.JOSEException;
+import com.nimbusds.jose.jwk.JWK;
+import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jose.jwk.KeyUse;
+import com.nimbusds.jose.jwk.RSAKey;
+import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.KeyStoreException;
+import java.text.ParseException;
+import java.util.List;
+
+/** Factory methods for common {@link KeyProvider} setups. */
+public final class KeyProviders {
+
+    private KeyProviders() {
+    }
+
+    /**
+     * Builds a provider from two JWKS JSON documents ({@code {"keys":[...]}}).
+     *
+     * @param ownJwksJson  this application's private keys
+     * @param peerJwksJson the peer's public keys
+     */
+    public static JwkSetKeyProvider fromJwks(String ownJwksJson, String peerJwksJson) {
+        try {
+            return JwkSetKeyProvider.builder()
+                    .ownKeys(JWKSet.parse(ownJwksJson))
+                    .peerKeys(JWKSet.parse(peerJwksJson))
+                    .build();
+        } catch (ParseException e) {
+            throw new IllegalArgumentException("Invalid JWKS JSON: " + e.getMessage(), e);
+        }
+    }
+
+    /** Same as {@link #fromJwks(String, String)} but reads the two JWKS documents from files. */
+    public static JwkSetKeyProvider fromJwksFiles(Path ownJwks, Path peerJwks) {
+        try {
+            return fromJwks(Files.readString(ownJwks), Files.readString(peerJwks));
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Cannot read JWKS file: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Builds a provider from Java KeyStores. Each entry's alias becomes its {@code kid}, so the
+     * peer must use the same aliases as kids.
+     *
+     * @param ownKeyStore     key store holding this application's private keys (PKCS12 or JKS)
+     * @param keyPassword     password of the private key entries
+     * @param peerTrustStore  key store holding the peer's certificates
+     * @param signingAlias    alias of the own signing key, or {@code null} if there is only one
+     * @param encryptionAlias alias of the peer's encryption certificate, or {@code null} if only one
+     */
+    public static JwkSetKeyProvider fromKeyStore(KeyStore ownKeyStore, char[] keyPassword, KeyStore peerTrustStore,
+                                                 String signingAlias, String encryptionAlias) {
+        try {
+            JWKSet own = JWKSet.load(ownKeyStore, name -> keyPassword);
+            JWKSet peer = JWKSet.load(peerTrustStore, null).toPublicJWKSet();
+            return JwkSetKeyProvider.builder()
+                    .ownKeys(own)
+                    .peerKeys(peer)
+                    .signingKeyId(signingAlias)
+                    .encryptionKeyId(encryptionAlias)
+                    .build();
+        } catch (KeyStoreException e) {
+            throw new IllegalArgumentException("Cannot load keys from key store: " + e.getMessage(), e);
+        }
+    }
+
+    /** Loads a PKCS12 or JKS key store from a stream. */
+    public static KeyStore loadKeyStore(InputStream in, String type, char[] storePassword) {
+        try {
+            KeyStore ks = KeyStore.getInstance(type);
+            ks.load(in, storePassword);
+            return ks;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Cannot load " + type + " key store: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Two parties that can talk to each other, with freshly generated RSA keys.
+     * For tests and demos only: the keys live in memory and are lost on restart.
+     */
+    public static TestParties generateTestParties() {
+        RSAKey aliceSig = rsa("alice-sig", KeyUse.SIGNATURE);
+        RSAKey aliceEnc = rsa("alice-enc", KeyUse.ENCRYPTION);
+        RSAKey bobSig = rsa("bob-sig", KeyUse.SIGNATURE);
+        RSAKey bobEnc = rsa("bob-enc", KeyUse.ENCRYPTION);
+        KeyProvider alice = JwkSetKeyProvider.builder()
+                .ownKeys(new JWKSet(List.<JWK>of(aliceSig, aliceEnc)))
+                .peerKeys(new JWKSet(List.<JWK>of(bobSig.toPublicJWK(), bobEnc.toPublicJWK())))
+                .build();
+        KeyProvider bob = JwkSetKeyProvider.builder()
+                .ownKeys(new JWKSet(List.<JWK>of(bobSig, bobEnc)))
+                .peerKeys(new JWKSet(List.<JWK>of(aliceSig.toPublicJWK(), aliceEnc.toPublicJWK())))
+                .build();
+        return new TestParties(alice, bob);
+    }
+
+    /**
+     * One provider that sends to itself (signs and encrypts with keys it can also verify and
+     * decrypt). For tests and demos only.
+     */
+    public static KeyProvider generateForTesting() {
+        RSAKey sig = rsa("loopback-sig", KeyUse.SIGNATURE);
+        RSAKey enc = rsa("loopback-enc", KeyUse.ENCRYPTION);
+        JWKSet own = new JWKSet(List.<JWK>of(sig, enc));
+        return JwkSetKeyProvider.builder().ownKeys(own).peerKeys(own).build();
+    }
+
+    /** Sender and receiver key providers produced by {@link #generateTestParties()}. */
+    public record TestParties(KeyProvider alice, KeyProvider bob) {
+    }
+
+    private static RSAKey rsa(String kid, KeyUse use) {
+        try {
+            return new RSAKeyGenerator(2048).keyID(kid).keyUse(use).generate();
+        } catch (JOSEException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}

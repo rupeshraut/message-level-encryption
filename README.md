@@ -1,0 +1,27 @@
+# Message Level Encryption
+
+Java 17 library for payload-level JWS/JWE protection on Nimbus JOSE+JWT, with interceptors for
+REST, Kafka and JMS (IBM MQ, Solace). Protection can be turned on and off at runtime, and every
+module works with or without Spring.
+
+| Module | What it is |
+|---|---|
+| `core` | `PayloadProtector` (sign-then-encrypt by default), key providers (JWKS, KeyStore, HashiCorp Vault), replay protection. No Spring. |
+| `spring` | Spring Boot 4 auto-configuration from `mle.*` properties. |
+| `rest` | Servlet filter, JDK HttpClient helpers, Spring client interceptor; body `{"encData": "..."}`. |
+| `kafka` | Kafka producer/consumer interceptors or serializers. |
+| `mq` | JMS (IBM MQ, Solace) helpers. |
+| `keytool` | `mle-keytool` CLI: CSR-based key setup per environment, JWKS for Vault, partner cert import. |
+
+Build: `./gradlew build` (JDK 17 or newer).
+
+## Documentation
+
+- [core](core/README.md): `PayloadProtector`, key providers, Vault, replay protection
+- [kafka](kafka/README.md): Kafka serializers and Spring wiring
+- [mq](mq/README.md): JMS (IBM MQ, Solace) wrapping and Spring wiring
+- [keytool](keytool/README.md): `mle-keytool` CLI
+- [Key and certificate generation](docs/key-generation.md): mle-keytool, OpenSSL and Venafi `vcert` routes
+
+Never commit private keys. The `.gitignore` excludes `keys/`, `*.p12`, `*.jks`, `*-key.pem` and `*.jwks.json`;
+production keys live in Vault.
