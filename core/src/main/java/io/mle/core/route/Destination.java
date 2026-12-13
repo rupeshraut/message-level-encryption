@@ -30,7 +30,7 @@ public record Destination(Kind kind, String name) {
 
     public Destination {
         Objects.requireNonNull(kind, "kind");
-        Objects.requireNonNull(name, "name");
+        name = name == null ? "" : name;
     }
 
     public static Destination kafkaTopic(String topic) {

@@ -2,7 +2,8 @@
 
 Java 17 library for payload-level JWS/JWE protection on Nimbus JOSE+JWT, with interceptors for
 REST, Kafka and JMS (IBM MQ, Solace). Protection can be turned on and off at runtime, and every
-module works with or without Spring.
+module works with or without Spring. One application can talk to several partners, each Kafka topic,
+JMS queue or URL with its own partner key and sender allow-list ([docs/multi-partner.md](docs/multi-partner.md)).
 
 | Module | What it is |
 |---|---|
@@ -20,6 +21,7 @@ Build: `./gradlew build` (JDK 17 or newer).
 - [core](core/README.md): `PayloadProtector`, key providers, Vault, replay protection
 - [kafka](kafka/README.md): Kafka serializers and Spring wiring
 - [mq](mq/README.md): JMS (IBM MQ, Solace) wrapping and Spring wiring
+- [Several partners](docs/multi-partner.md): per-topic, per-queue and per-URL partner keys, sender allow-lists, replies
 - [keytool](keytool/README.md): `mle-keytool` CLI
 - [Key and certificate generation](docs/key-generation.md): mle-keytool, OpenSSL and Venafi `vcert` routes
 

@@ -41,6 +41,14 @@ your error handler / DLT instead of blocking the partition.
 | `mle.enabled` | `true` | Global switch (shared spring module) |
 | `mle.kafka.enabled` | `true` | Register the Kafka wrapping at all |
 
+## Several partners
+
+Each record is protected for its topic. With `mle.routes` (or a `Routes` bean), `payments.request` is
+encrypted to the payments partner, `ledger.*` to the ledger partner, and `payments.response` only accepts
+records signed by `payments-sig-*` (others fail with `SerializationException`, cause reason
+`SENDER_NOT_ALLOWED`, so `ErrorHandlingDeserializer` sends them to the DLT). See
+[docs/multi-partner.md](../docs/multi-partner.md).
+
 ## On / off
 
 * Global: the core switch (`MleSwitch`, or `mle.enabled`). Off means records are sent in clear.

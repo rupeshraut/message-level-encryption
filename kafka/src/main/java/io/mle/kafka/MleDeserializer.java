@@ -2,6 +2,7 @@ package io.mle.kafka;
 
 import io.mle.core.InboundPolicy;
 import io.mle.core.PayloadProtector;
+import io.mle.core.route.Destination;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Objects;
@@ -20,6 +21,9 @@ import org.apache.kafka.common.serialization.Deserializer;
  *       switched off, so a switch-off never leaves consumers with unreadable records.</li>
  *   <li>Unprotected values are rejected when the protector's {@link InboundPolicy} is REQUIRED and
  *       protection is on; with OPTIONAL they pass through (useful during rollout).</li>
+ *   <li>Per topic, the protector's routes can restrict which partner signing keys are accepted
+ *       ({@code payments.response} only from {@code payments-sig-*}), override the inbound policy, or
+ *       switch the topic off.</li>
  * </ul>
  * Failures throw {@link SerializationException}; wrap this in Spring Kafka's
  * {@code ErrorHandlingDeserializer} to route poison records to a DLT instead of blocking the partition.
@@ -77,16 +81,17 @@ public class MleDeserializer<T> implements Deserializer<T> {
             Header h = headers.lastHeader(isKey ? MleKafkaConfig.KEY_HEADER : MleKafkaConfig.HEADER);
             marked = h != null && MleKafkaConfig.HEADER_VALUE.equals(new String(h.value(), StandardCharsets.US_ASCII));
         }
+        Destination destination = Destination.kafkaTopic(topic);
         String text = (marked || looksAscii(data)) ? new String(data, StandardCharsets.US_ASCII) : null;
         if (marked || PayloadProtector.looksLikeJose(text)) {
             try {
-                return protector.unprotect(text);
+                return protector.unprotectWithHeaders(destination, text).payload();
             } catch (RuntimeException e) {
                 throw new SerializationException("Cannot verify/decrypt record from topic " + topic, e);
             }
         }
-        boolean on = enabled && protector.isEnabled();
-        if (on && protector.inboundPolicy() == InboundPolicy.REQUIRED) {
+        boolean on = enabled && protector.isEnabled(destination);
+        if (on && protector.inboundPolicy(destination) == InboundPolicy.REQUIRED) {
             throw new SerializationException("Unprotected record rejected on topic " + topic
                     + " (inbound policy REQUIRED)");
         }

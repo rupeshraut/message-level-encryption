@@ -16,6 +16,11 @@ import org.springframework.core.io.Resource;
  *   keys:
  *     own-jwks: file:/etc/mle/own.jwks.json
  *     peer-jwks: classpath:partner.jwks.json
+ *   routes:                       # several partners: one route per destination
+ *     - match: { kafka-topic: "payments.request" }
+ *       encrypt-to: payments-enc-2026q4
+ *     - match: { kafka-topic: "payments.response" }
+ *       accept-from: [ "payments-sig-*" ]
  * </pre>
  */
 @ConfigurationProperties(prefix = "mle")
@@ -42,6 +47,100 @@ public class MleProperties {
     private final Keys keys = new Keys();
 
     private final Replay replay = new Replay();
+
+    /**
+     * Per-destination routes, first match wins: which partner key outbound payloads are encrypted to,
+     * which partner signing keys are accepted inbound, and per-destination switches. Destinations
+     * without a route use keys.encryption-key-id and accept any partner in the registry.
+     */
+    private java.util.List<RouteSpec> routes = new java.util.ArrayList<>();
+
+    private final Reply reply = new Reply();
+
+    public java.util.List<RouteSpec> getRoutes() { return routes; }
+    public void setRoutes(java.util.List<RouteSpec> routes) { this.routes = routes; }
+
+    /** How a reply (REST response) finds the requester's encryption key. */
+    public Reply getReply() { return reply; }
+
+    public static class RouteSpec {
+
+        /** Which destination this route is for. Set exactly one field. */
+        private final Match match = new Match();
+
+        /** kid of the partner's public encryption key (in peer-jwks) to encrypt outbound payloads to. */
+        private String encryptTo;
+
+        /** Signing kid patterns accepted inbound, e.g. payments-sig-*. Empty accepts any registered partner. */
+        private java.util.List<String> acceptFrom = new java.util.ArrayList<>();
+
+        /** Per-route switch on top of mle.enabled. Off sends in clear and accepts clear payloads. */
+        private boolean enabled = true;
+
+        /** Overrides mle.inbound-policy for this route. */
+        private InboundPolicy inboundPolicy;
+
+        public Match getMatch() { return match; }
+        public String getEncryptTo() { return encryptTo; }
+        public void setEncryptTo(String encryptTo) { this.encryptTo = encryptTo; }
+        public java.util.List<String> getAcceptFrom() { return acceptFrom; }
+        public void setAcceptFrom(java.util.List<String> acceptFrom) { this.acceptFrom = acceptFrom; }
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public InboundPolicy getInboundPolicy() { return inboundPolicy; }
+        public void setInboundPolicy(InboundPolicy inboundPolicy) { this.inboundPolicy = inboundPolicy; }
+    }
+
+    /** Destination patterns: ** matches anything, * anything except /. */
+    public static class Match {
+        /** Kafka topic, e.g. payments.request or ledger.*. */
+        private String kafkaTopic;
+        /** JMS queue (IBM MQ, Solace), e.g. SETTLE.REQ. */
+        private String jmsQueue;
+        /** JMS topic. */
+        private String jmsTopic;
+        /** URL an HTTP client calls, e.g. https://cards.partner.com/**. */
+        private String url;
+        /** Request path the HTTP server receives, e.g. /payments/**. */
+        private String path;
+
+        public String getKafkaTopic() { return kafkaTopic; }
+        public void setKafkaTopic(String kafkaTopic) { this.kafkaTopic = kafkaTopic; }
+        public String getJmsQueue() { return jmsQueue; }
+        public void setJmsQueue(String jmsQueue) { this.jmsQueue = jmsQueue; }
+        public String getJmsTopic() { return jmsTopic; }
+        public void setJmsTopic(String jmsTopic) { this.jmsTopic = jmsTopic; }
+        public String getUrl() { return url; }
+        public void setUrl(String url) { this.url = url; }
+        public String getPath() { return path; }
+        public void setPath(String path) { this.path = path; }
+    }
+
+    public static class Reply {
+
+        /** Derive the reply key from the request's signer kid by replacing -sig- with -enc-, when that key exists. */
+        private boolean deriveFromSignerKid = true;
+
+        /** Explicit reply keys, checked first: signer kid pattern to partner encryption kid. */
+        private java.util.List<ReplyKey> keys = new java.util.ArrayList<>();
+
+        public boolean isDeriveFromSignerKid() { return deriveFromSignerKid; }
+        public void setDeriveFromSignerKid(boolean deriveFromSignerKid) { this.deriveFromSignerKid = deriveFromSignerKid; }
+        public java.util.List<ReplyKey> getKeys() { return keys; }
+        public void setKeys(java.util.List<ReplyKey> keys) { this.keys = keys; }
+    }
+
+    public static class ReplyKey {
+        /** Signer kid pattern, e.g. payments-sig-*. */
+        private String signer;
+        /** Partner encryption kid to encrypt replies to. */
+        private String encryptTo;
+
+        public String getSigner() { return signer; }
+        public void setSigner(String signer) { this.signer = signer; }
+        public String getEncryptTo() { return encryptTo; }
+        public void setEncryptTo(String encryptTo) { this.encryptTo = encryptTo; }
+    }
 
     /** Replay protection: message age window and duplicate detection. */
     public Replay getReplay() {
@@ -134,7 +233,10 @@ public class MleProperties {
         /** kid (or key store alias) of the own signing key. Optional when there is only one. */
         private String signingKeyId;
 
-        /** kid (or trust store alias) of the peer encryption key. Optional when there is only one. */
+        /**
+         * kid (or trust store alias) of the default peer encryption key. Optional when there is only
+         * one. Routes (mle.routes[].encrypt-to) override it per destination.
+         */
         private String encryptionKeyId;
 
         private final Store keyStore = new Store();

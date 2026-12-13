@@ -54,6 +54,24 @@ Interceptor contract: check `isEnabled()` and pass through when false; on inboun
 
 Ed25519/X25519 (OKP) keys are not supported yet; they need Google Tink on the classpath.
 
+## Several partners (routes)
+
+One application, many partners: the peer JWKS is a registry of every partner's public keys, and
+`Routes` map each destination (Kafka topic, JMS queue/topic, URL, server path) to the partner kid
+to encrypt to and the signing kids accepted from it. Replies are encrypted back to the requester.
+Signers, encrypters and route lookups are cached. See [docs/multi-partner.md](../docs/multi-partner.md).
+
+```java
+PayloadProtector protector = PayloadProtector.builder()
+        .keyProvider(keys)
+        .routes(Routes.builder()
+                .route(Route.kafkaTopic("payments.request").encryptTo("payments-enc-2026q4"))
+                .route(Route.kafkaTopic("payments.response").acceptFrom("payments-sig-*"))
+                .build())
+        .build();
+String jose = protector.protect(Destination.kafkaTopic("payments.request"), bytes);
+```
+
 ## Spring Boot (module `spring`)
 
 Set one key source:

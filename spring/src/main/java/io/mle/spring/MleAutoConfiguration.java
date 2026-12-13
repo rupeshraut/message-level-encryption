@@ -13,6 +13,9 @@ import io.mle.core.key.KeyProvider;
 import io.mle.core.key.KeyProviders;
 import io.mle.core.key.vault.VaultAuth;
 import io.mle.core.key.vault.VaultKeyProvider;
+import io.mle.core.route.Destination;
+import io.mle.core.route.Route;
+import io.mle.core.route.Routes;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -43,13 +46,54 @@ public class MleAutoConfiguration {
         return new MleSwitch(properties.isEnabled());
     }
 
+    /** Routes from mle.routes and mle.reply. Define your own Routes bean to build them in code. */
+    @Bean
+    @ConditionalOnMissingBean
+    public Routes mleRoutes(MleProperties properties) {
+        return routes(properties);
+    }
+
+    static Routes routes(MleProperties properties) {
+        Routes.Builder b = Routes.builder().deriveReplyKeys(properties.getReply().isDeriveFromSignerKid());
+        int i = 0;
+        for (MleProperties.RouteSpec spec : properties.getRoutes()) {
+            Route route = route(spec.getMatch(), i++).encryptTo(spec.getEncryptTo())
+                    .acceptFrom(spec.getAcceptFrom() == null ? java.util.List.of() : spec.getAcceptFrom())
+                    .enabled(spec.isEnabled())
+                    .inboundPolicy(spec.getInboundPolicy());
+            b.route(route);
+        }
+        for (MleProperties.ReplyKey k : properties.getReply().getKeys()) {
+            if (!hasText(k.getSigner()) || !hasText(k.getEncryptTo())) {
+                throw new IllegalStateException("mle.reply.keys entries need both signer and encrypt-to");
+            }
+            b.replyKey(k.getSigner().trim(), k.getEncryptTo().trim());
+        }
+        return b.build();
+    }
+
+    private static Route route(MleProperties.Match m, int index) {
+        java.util.List<Route> set = new java.util.ArrayList<>();
+        if (hasText(m.getKafkaTopic())) set.add(Route.of(Destination.Kind.KAFKA_TOPIC, m.getKafkaTopic().trim()));
+        if (hasText(m.getJmsQueue())) set.add(Route.of(Destination.Kind.JMS_QUEUE, m.getJmsQueue().trim()));
+        if (hasText(m.getJmsTopic())) set.add(Route.of(Destination.Kind.JMS_TOPIC, m.getJmsTopic().trim()));
+        if (hasText(m.getUrl())) set.add(Route.of(Destination.Kind.HTTP_URL, m.getUrl().trim()));
+        if (hasText(m.getPath())) set.add(Route.of(Destination.Kind.HTTP_PATH, m.getPath().trim()));
+        if (set.size() != 1) {
+            throw new IllegalStateException("mle.routes[" + index + "].match needs exactly one of kafka-topic, "
+                    + "jms-queue, jms-topic, url or path; found " + set.size());
+        }
+        return set.get(0);
+    }
+
     @Bean
     @ConditionalOnMissingBean
     @ConditionalOnBean(KeyProvider.class)
     public PayloadProtector payloadProtector(MleProperties properties, KeyProvider keyProvider, MleSwitch mleSwitch,
-                                             ObjectProvider<ReplayCache> replayCache) {
+                                             ObjectProvider<ReplayCache> replayCache, ObjectProvider<Routes> routes) {
         MleProperties.Replay replay = properties.getReplay();
         PayloadProtector.Builder builder = PayloadProtector.builder()
+                .routes(routes.getIfAvailable(() -> routes(properties)))
                 .maxMessageAge(replay.getMaxAge())
                 .clockSkew(replay.getClockSkew())
                 .keyProvider(keyProvider)

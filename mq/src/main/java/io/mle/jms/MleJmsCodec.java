@@ -2,6 +2,9 @@ package io.mle.jms;
 
 import io.mle.core.InboundPolicy;
 import io.mle.core.PayloadProtector;
+import io.mle.core.route.Destination;
+import jakarta.jms.Queue;
+import jakarta.jms.Topic;
 import jakarta.jms.BytesMessage;
 import jakarta.jms.JMSException;
 import jakarta.jms.Message;
@@ -17,6 +20,11 @@ import java.util.Objects;
  * <p>A protected message carries the string property {@value #PROPERTY} = {@value #PROPERTY_VALUE}
  * (a plain identifier, so IBM MQ and Solace both accept it). Text bodies stay text and bytes bodies
  * stay bytes, which keeps non-Java consumers (MQ MQSTR/ MQ binary, Solace SMF) working.
+ *
+ * <p>Each message is protected for its JMS destination: the protector's routes pick the partner key
+ * per queue or topic ({@code SETTLE.REQ} to {@code settle-enc-...}), restrict which partner signing
+ * keys are accepted on it, and can switch protection off for it. Inbound, the destination is read
+ * from {@link Message#getJMSDestination()}. Unrouted destinations use the defaults.
  *
  * <p>Other message types (Map, Object, Stream) are not supported: sending one while protection is on
  * fails with {@link JMSException} rather than going out in clear.
@@ -40,20 +48,34 @@ public final class MleJmsCodec {
         return protector.isEnabled();
     }
 
-    /** Encrypts/signs the message body before send. No-op when protection is off. */
+    /** Whether messages to {@code destination} are protected right now (global and route switch). */
+    public boolean enabled(jakarta.jms.Destination destination) throws JMSException {
+        return protector.isEnabled(destinationOf(destination));
+    }
+
+    /** Encrypts/signs the message body before send, for the default route. No-op when protection is off. */
     public void protect(Message m) throws JMSException {
-        if (m == null || !enabled() || isProtected(m)) {
+        protect(m, null);
+    }
+
+    /**
+     * Encrypts/signs the message body before it is sent to {@code destination}, with that
+     * destination's route. No-op when protection is off for it.
+     */
+    public void protect(Message m, jakarta.jms.Destination destination) throws JMSException {
+        Destination d = destinationOf(destination);
+        if (m == null || !protector.isEnabled(d) || isProtected(m)) {
             return; // isProtected: avoid double protection when factories are wrapped twice
         }
         if (m instanceof TextMessage t) {
             String text = t.getText();
             if (text == null) return;
-            t.setText(protector.protect(text.getBytes(StandardCharsets.UTF_8)));
+            t.setText(protector.protect(d, text.getBytes(StandardCharsets.UTF_8)));
         } else if (m instanceof BytesMessage b) {
             b.reset();
             byte[] plain = readAll(b);
             b.clearBody();
-            b.writeBytes(protector.protect(plain).getBytes(StandardCharsets.US_ASCII));
+            b.writeBytes(protector.protect(d, plain).getBytes(StandardCharsets.US_ASCII));
         } else if (hasBody(m)) {
             throw new JMSException("Message level encryption supports only TextMessage and BytesMessage, got "
                     + m.getClass().getName());
@@ -69,10 +91,11 @@ public final class MleJmsCodec {
             return null;
         }
         boolean marked = isProtected(m);
+        Destination d = destinationOf(m.getJMSDestination());
         if (m instanceof TextMessage t) {
             String text = t.getText();
             if (text != null && (marked || PayloadProtector.looksLikeJose(text))) {
-                byte[] plain = decrypt(text, m);
+                byte[] plain = decrypt(text, m, d);
                 t.clearBody();
                 t.setText(new String(plain, StandardCharsets.UTF_8));
                 return m;
@@ -82,7 +105,7 @@ public final class MleJmsCodec {
             byte[] body = readAll(b);
             String text = new String(body, StandardCharsets.US_ASCII);
             if (marked || PayloadProtector.looksLikeJose(text)) {
-                byte[] plain = decrypt(text, m);
+                byte[] plain = decrypt(text, m, d);
                 b.clearBody();
                 b.writeBytes(plain);
                 b.reset(); // back to read-only mode, as the application expects
@@ -90,22 +113,46 @@ public final class MleJmsCodec {
             }
             b.reset();
         }
-        if (enabled() && protector.inboundPolicy() == InboundPolicy.REQUIRED && hasBody(m)) {
+        if (protector.isEnabled(d) && protector.inboundPolicy(d) == InboundPolicy.REQUIRED && hasBody(m)) {
             throw new JMSException("Unprotected message " + m.getJMSMessageID()
                     + " rejected (inbound policy REQUIRED)");
         }
         return m;
     }
 
-    private byte[] decrypt(String jose, Message m) throws JMSException {
+    private byte[] decrypt(String jose, Message m, Destination d) throws JMSException {
         try {
-            return protector.unprotect(jose);
+            return protector.unprotectWithHeaders(d, jose).payload();
         } catch (RuntimeException e) {
             JMSException je = new JMSException("Cannot verify/decrypt message " + m.getJMSMessageID() + ": " + e.getMessage());
             je.initCause(e);
             je.setLinkedException(e);
             throw je;
         }
+    }
+
+    /**
+     * Route key for a JMS destination: {@code jms-queue} or {@code jms-topic} with the provider's
+     * queue or topic name (a {@code queue:///} or {@code topic://} URI prefix and query are dropped).
+     * {@code null} for null or unknown destination types, which then use the defaults.
+     */
+    public static Destination destinationOf(jakarta.jms.Destination destination) throws JMSException {
+        if (destination instanceof Queue q) {
+            return Destination.jmsQueue(cleanName(q.getQueueName()));
+        }
+        if (destination instanceof Topic t) {
+            return Destination.jmsTopic(cleanName(t.getTopicName()));
+        }
+        return null;
+    }
+
+    private static String cleanName(String name) {
+        if (name == null) return "";
+        String n = name;
+        if (n.startsWith("queue:///")) n = n.substring(9);
+        else if (n.startsWith("topic://")) n = n.substring(8);
+        int q = n.indexOf('?');
+        return q >= 0 ? n.substring(0, q) : n;
     }
 
     public static boolean isProtected(Message m) throws JMSException {

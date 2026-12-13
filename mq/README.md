@@ -44,6 +44,13 @@ is already wrapped is left alone, so nothing is encrypted twice.
 | `mle.mq.enabled` | `true` | Register the JMS wrapping at all |
 | `mle.mq.connection-factory-beans` | all | Comma list of bean names to wrap |
 
+## Several partners
+
+Each message is protected for its queue or topic: the producer's destination (or the one passed to
+`send`) picks the partner key, and inbound messages are checked against the allow-list of
+`getJMSDestination()`. Configure with `mle.routes` entries using `jms-queue` or `jms-topic`. See
+[docs/multi-partner.md](../docs/multi-partner.md).
+
 ## On / off and failures
 
 Same rules as Kafka: off sends in clear, protected messages are always decrypted, clear messages are

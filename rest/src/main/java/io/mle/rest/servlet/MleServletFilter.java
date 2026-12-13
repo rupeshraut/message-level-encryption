@@ -3,6 +3,8 @@ package io.mle.rest.servlet;
 import io.mle.core.InboundPolicy;
 import io.mle.core.MleException;
 import io.mle.core.PayloadProtector;
+import io.mle.core.UnprotectedPayload;
+import io.mle.core.route.Destination;
 import io.mle.rest.MleRestSettings;
 import jakarta.servlet.Filter;
 import jakarta.servlet.FilterChain;
@@ -27,6 +29,12 @@ import java.util.logging.Logger;
  * and passed through when it is OPTIONAL. A body that fails decryption or signature verification
  * also gets 400 with no detail.
  *
+ * <p>Several partners: the request path is the route key ({@code path} routes, e.g.
+ * {@code /payments/**}). A route can restrict which partner signing keys may call it (others get
+ * 403) and switch protection off for it. The response is encrypted back to whoever signed the
+ * request (see {@link io.mle.core.route.Routes} for how the reply key is found); for bodiless
+ * requests that ask for a protected response, the route's {@code encryptTo} or the default key is used.
+ *
  * <p>Synchronous requests only in this version (no async servlet support).
  */
 public class MleServletFilter implements Filter {
@@ -45,13 +53,19 @@ public class MleServletFilter implements Filter {
     public void doFilter(ServletRequest req, ServletResponse res, FilterChain chain)
             throws IOException, ServletException {
         if (!(req instanceof HttpServletRequest request) || !(res instanceof HttpServletResponse response)
-                || !settings.isEnabled() || !protector.isEnabled() || settings.isExcluded(pathOf(request))) {
+                || !settings.isEnabled() || settings.isExcluded(pathOf(request))) {
+            chain.doFilter(req, res);
+            return;
+        }
+        Destination destination = Destination.httpPath(pathOf(request));
+        if (!protector.isEnabled(destination)) {
             chain.doFilter(req, res);
             return;
         }
 
         HttpServletRequest downstreamRequest = request;
         boolean protectedRequest = false;
+        UnprotectedPayload inbound = null;
 
         if (hasBody(request)) {
             byte[] raw = request.getInputStream().readAllBytes();
@@ -59,14 +73,16 @@ public class MleServletFilter implements Filter {
             byte[] body;
             if (jose.isPresent()) {
                 try {
-                    body = protector.unprotect(jose.get());
+                    inbound = protector.unprotectWithHeaders(destination, jose.get());
+                    body = inbound.payload();
                 } catch (MleException e) {
                     LOG.log(Level.FINE, "Rejected protected request", e);
-                    response.sendError(HttpServletResponse.SC_BAD_REQUEST);
+                    response.sendError(e.reason() == MleException.Reason.SENDER_NOT_ALLOWED
+                            ? HttpServletResponse.SC_FORBIDDEN : HttpServletResponse.SC_BAD_REQUEST);
                     return;
                 }
                 protectedRequest = true;
-            } else if (protector.inboundPolicy() == InboundPolicy.REQUIRED) {
+            } else if (protector.inboundPolicy(destination) == InboundPolicy.REQUIRED) {
                 response.sendError(HttpServletResponse.SC_BAD_REQUEST);
                 return;
             } else {
@@ -91,7 +107,7 @@ public class MleServletFilter implements Filter {
             response.setContentLength(0);
             return;
         }
-        byte[] envelope = settings.envelope().wrap(protector.protect(body));
+        byte[] envelope = settings.envelope().wrap(protector.protectReply(destination, inbound, body));
         response.setContentType(MleRestSettings.JSON_MEDIA_TYPE);
         response.setContentLength(envelope.length);
         response.getOutputStream().write(envelope);

@@ -1,6 +1,7 @@
 package io.mle.rest.spring;
 
 import io.mle.core.PayloadProtector;
+import io.mle.core.route.Destination;
 import io.mle.rest.MleRestSettings;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpRequest;
@@ -20,6 +21,10 @@ import java.util.Optional;
  * as {@code {"encData": "<JWE>"}} and unwraps responses in that shape. Add it to the clients that
  * talk to MLE peers, for example {@code RestClient.builder().requestInterceptor(interceptor)}.
  *
+ * <p>Several partners: one interceptor serves every client. The request URL is the route key
+ * ({@code url} routes, e.g. {@code https://cards.partner.com/**}), so each partner's calls are
+ * encrypted to its own key and its responses are checked against the route's sender allow-list.
+ *
  * <p>Not for {@code WebClient}, which is reactive and needs an {@code ExchangeFilterFunction}.
  */
 public class MleClientHttpRequestInterceptor implements ClientHttpRequestInterceptor {
@@ -35,13 +40,14 @@ public class MleClientHttpRequestInterceptor implements ClientHttpRequestInterce
     @Override
     public ClientHttpResponse intercept(HttpRequest request, byte[] body, ClientHttpRequestExecution execution)
             throws IOException {
-        if (!settings.isEnabled() || !protector.isEnabled()) {
+        Destination destination = Destination.url(request.getURI());
+        if (!settings.isEnabled() || !protector.isEnabled(destination)) {
             return execution.execute(request, body);
         }
         HttpHeaders headers = request.getHeaders();
         byte[] outgoing = body;
         if (body != null && body.length > 0) {
-            outgoing = settings.envelope().wrap(protector.protect(body));
+            outgoing = settings.envelope().wrap(protector.protect(destination, body));
             headers.setContentLength(outgoing.length);
         }
         headers.set(MleRestSettings.ACCEPT_HEADER, MleRestSettings.ACCEPT_VALUE);
@@ -55,7 +61,7 @@ public class MleClientHttpRequestInterceptor implements ClientHttpRequestInterce
         byte[] plaintext;
         try {
             // Plain responses (errors from gateways, unprotected peers) are handed back unchanged.
-            plaintext = jose.isPresent() ? protector.unprotect(jose.get()) : raw;
+            plaintext = jose.isPresent() ? protector.unprotectWithHeaders(destination, jose.get()).payload() : raw;
         } finally {
             response.close();
         }

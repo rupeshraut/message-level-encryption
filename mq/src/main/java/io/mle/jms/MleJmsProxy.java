@@ -98,13 +98,14 @@ final class MleJmsProxy implements InvocationHandler {
         }
 
         // ---- outbound ----
-        if (target instanceof MessageProducer && name.equals("send") && args != null) {
+        if (target instanceof MessageProducer producer && name.equals("send") && args != null) {
+            Destination destination = args[0] instanceof Destination d ? d : producer.getDestination();
             for (Object a : args) {
-                if (a instanceof Message m) codec.protect(m);
+                if (a instanceof Message m) codec.protect(m, destination);
             }
         } else if (target instanceof JMSProducer && name.equals("send") && args != null && args.length == 2) {
             Object body = args[1];
-            Message msg = toProtectedMessage(body);
+            Message msg = toProtectedMessage((Destination) args[0], body);
             if (msg != null) {
                 ((JMSProducer) target).send((Destination) args[0], msg);
                 return proxy;
@@ -163,8 +164,8 @@ final class MleJmsProxy implements InvocationHandler {
     }
 
     /** Converts a JMSProducer body into a protected message, or returns null to send as-is. */
-    private Message toProtectedMessage(Object body) throws JMSException {
-        if (!codec.enabled()) {
+    private Message toProtectedMessage(Destination destination, Object body) throws JMSException {
+        if (!codec.enabled(destination)) {
             return null;
         }
         Message msg;
@@ -182,7 +183,7 @@ final class MleJmsProxy implements InvocationHandler {
             throw new JMSRuntimeException("Message level encryption supports only String and byte[] bodies, got "
                     + body.getClass().getName());
         }
-        codec.protect(msg);
+        codec.protect(msg, destination);
         return msg;
     }
 
