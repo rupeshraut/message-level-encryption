@@ -35,7 +35,7 @@ Interceptor contract: check `isEnabled()` and pass through when false; on inboun
 | Inbound allow list | PS*, RS*, ES*, HS*; RSA-OAEP-256/384/512, ECDH-ES*, A*KW, A*GCMKW, dir; A*GCM, A*CBC-HS*. RSA1_5, RSA-OAEP (SHA-1) and `none` rejected |
 | Inbound mode | Must match the configured mode (no downgrade from sign+encrypt to sign-only) |
 | Custom headers | Go in the inner JWS header (signed and encrypted) |
-| Replay protection | Every message carries signed `iat` and `jti`. Inbound older than 5 min (+60 s skew), future-dated or without `iat` → `EXPIRED`. Duplicate `jti` → `REPLAYED`, only when a `ReplayCache` is set (off by default, since Kafka/MQ redelivery would trip it) |
+| Replay protection | Every message carries signed `iat` and `jti`. Inbound older than 5 min (+60 s skew), future-dated or without `iat` → `EXPIRED`. Duplicate `jti` → `REPLAYED`, only when a `ReplayCache` is set (in-memory, `JdbcReplayCache`, or `SetIfAbsentReplayCache` for Redis). Both checks can be overridden per route (`Route.maxMessageAge`, `Route.detectDuplicates`) |
 
 ## Keys
 
@@ -53,6 +53,24 @@ Interceptor contract: check `isEnabled()` and pass through when false; on inboun
   (loopback). Tests only.
 
 Ed25519/X25519 (OKP) keys are not supported yet; they need Google Tink on the classpath.
+
+## Several partners (routes)
+
+One application, many partners: the peer JWKS is a registry of every partner's public keys, and
+`Routes` map each destination (Kafka topic, JMS queue/topic, URL, server path) to the partner kid
+to encrypt to and the signing kids accepted from it. Replies are encrypted back to the requester.
+Signers, encrypters and route lookups are cached. See [docs/multi-partner.md](../docs/multi-partner.md).
+
+```java
+PayloadProtector protector = PayloadProtector.builder()
+        .keyProvider(keys)
+        .routes(Routes.builder()
+                .route(Route.kafkaTopic("payments.request").encryptTo("payments-enc-2026q4"))
+                .route(Route.kafkaTopic("payments.response").acceptFrom("payments-sig-*"))
+                .build())
+        .build();
+String jose = protector.protect(Destination.kafkaTopic("payments.request"), bytes);
+```
 
 ## Spring Boot (module `spring`)
 

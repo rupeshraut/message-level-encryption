@@ -1,6 +1,6 @@
 # MLE key and certificate generation guide
 
-Last checked 2026-12-13. Shared copy: [Claude Doc](https://claude.ai/artifact/5s4ApQKhjU5Rg3sR886ERs). CLI reference: [keytool README](../keytool/README.md).
+Last checked 2026-12-13. New to CSRs and kids? Start with [How it works](#how-it-works-keys-csrs-certificates-and-kids). Shared copy: [Claude Doc](https://claude.ai/artifact/5s4ApQKhjU5Rg3sR886ERs). CLI reference: [keytool README](../keytool/README.md).
 
 ## Overview
 
@@ -30,6 +30,158 @@ Run the flow once per app in each of dev, test and prod, with a separate Venafi 
 - Partners' public keys, stored in Vault field `peer-jwks`.
 
 The library's Vault key provider reads only JWKS, so every option needs a JWKS step. OpenSSL and vcert cannot write JWKS; use `mle-keytool complete` or `mle-keytool import` for that one step.
+
+## How it works: keys, CSRs, certificates and kids
+
+This section explains the concepts behind the steps in the options below. Read it once before your first setup.
+
+### Private key, public key, CSR and certificate
+
+Each key pair has one private key and one matching public key. A CSR and a certificate are two wrappers around that same public key; neither ever contains the private key.
+
+| Item | Holds | Who has it | Secret? |
+| --- | --- | --- | --- |
+| Private key (`<kid>-key.pem`, then `own-jwks` in Vault) | The private half of the pair | Only your app | Yes |
+| CSR (`<kid>.csr`) | Your public key, the subject (`CN=<kid>`), the requested key usage, and a signature made with your private key | You and Venafi | No |
+| Certificate (`<kid>-cert.pem`, `x5c` in the JWKS) | The same public key and subject, plus issuer, serial, validity dates and key usage, signed by the CA | You, Venafi and partners | No |
+| Public JWKS (`<app>-public.jwks.json`) | The public key with its `kid`, `use` and the cert chain in `x5c` | You and partners (their `peer-jwks`) | No |
+
+A decoded encryption CSR looks like this (`openssl req -in orders-enc-2026q4.csr -noout -text -verify`, modulus and signature shortened):
+
+```text
+verify OK
+Certificate Request:
+    Data:
+        Version: 1 (0x0)
+        Subject: CN=orders-enc-2026q4, OU=Payments, O=Acme, C=US
+        Subject Public Key Info:
+            Public Key Algorithm: rsaEncryption
+                Public-Key: (3072 bit)
+                Modulus: 00:c4:1f:...        <- your public key
+                Exponent: 65537 (0x10001)
+        Requested Extensions:
+            X509v3 Key Usage: critical
+                Key Encipherment
+    Signature Algorithm: sha256WithRSAEncryption
+    Signature Value: 5a:91:...               <- made with your private key
+```
+
+`verify OK` means the signature matches the public key inside the CSR, which proves you hold the private key without revealing it. The signing CSR is the same except for `CN=orders-sig-2026q4` and `Digital Signature`.
+
+### What Venafi does with a CSR
+
+Venafi does not create a public key. It takes the one in your CSR and wraps it in a certificate signed by your company CA:
+
+1. Read the CSR and take out the public key and subject.
+2. Check the CSR signature against that public key (proof of possession).
+3. Apply the zone policy: allowed key size, key usage, validity (for example one year), serial number and issuer.
+4. Sign subject + your public key + those fields with the CA's private key.
+5. Return `<kid>-cert.pem` and the CA chain.
+
+```text
+CSR:  subject + your public key + signed by YOUR private key
+Cert: subject + your public key + validity + issuer + key usage + signed by the CA
+```
+
+The public key that `mle-keytool csr` generated and the one in the certificate are byte for byte the same. `mle-keytool complete` checks exactly that before it writes the JWKS.
+
+**Why go through Venafi at all:**
+
+- **Proof of origin.** The CA vouches that the key belongs to `orders-enc-2026q4`, so a partner can tell your key from a fake one.
+- **Governance.** Zone policy enforces key size, usage and validity. Venafi keeps an inventory of every MLE key, alerts before expiry and keeps an audit trail, which payment and PCI audits expect.
+- **Revocation.** If a key leaks, its certificate can be revoked.
+
+Venafi never sees your private key and plays no part at runtime: messages never touch it.
+
+**Current gap:** the library trusts a partner key because its `kid` is pinned in your `peer-jwks`. It does not yet validate the `x5c` chain against your CA or check revocation at runtime. Until that is added, the CA signature gives you governance and a checked hand-over of keys, not runtime trust. Check partner certificates against the CA when you import them (`openssl verify -CAfile ca.pem partner-cert.pem`).
+
+### Which key is used for what (JWS vs JWE)
+
+Every app has two key pairs: one for signing (JWS) and one for encryption (JWE). When app A sends a message to app B:
+
+| Step | Key | Whose | Selected by |
+| --- | --- | --- | --- |
+| 1. Sign the payload (JWS, PS256) | Signing **private** key | A | `mle.keys.signing-key-id` on A |
+| 2. Encrypt the signed payload (JWE, RSA-OAEP-256 + A256GCM) | Encryption **public** key | B | `mle.keys.encryption-key-id` on A |
+| 3. Decrypt | Encryption **private** key | B | `kid` in the JWE header |
+| 4. Verify the signature | Signing **public** key | A | `kid` in the JWS header |
+
+The rule: you sign and decrypt with your own private keys, and you encrypt to and verify with the partner's public keys. A response reverses the roles. Only public keys are ever exchanged.
+
+### Where the kid appears
+
+The kid is the name that ties a private key, its CSR, its certificate and its JWK together. It appears in four places:
+
+1. **CSR and certificate:** the CN, `CN=orders-enc-2026q4`. Nothing reads it at runtime; it is a label, and `mle-keytool import` uses it as the default kid for partner certs.
+2. **JWKS files:** the `kid` field of each key.
+
+    ```json
+    {"keys":[{"kty":"RSA","kid":"orders-enc-2026q4","use":"enc","n":"...","e":"AQAB","x5c":["MIID..."]}]}
+    ```
+
+3. **Message headers,** in the clear on every message:
+    - outer JWE header, the receiver's encryption kid: `{"alg":"RSA-OAEP-256","enc":"A256GCM","cty":"JOSE","kid":"payments-enc-2026q4"}`
+    - inner JWS header (inside the encryption), the sender's signing kid, with the replay fields: `{"alg":"PS256","kid":"orders-sig-2026q4","iat":...,"jti":"..."}`
+4. **Configuration:** `mle.keys.signing-key-id` (your signing kid) and `mle.keys.encryption-key-id` (the partner's encryption kid). Both are optional when the JWKS holds only one key of that use.
+
+Kids are public. Knowing one gives no access.
+
+### How the code selects keys by kid
+
+App code never handles a kid; the core module does it.
+
+- **Sending** (`JosePayloadProtector`): the JWS header gets the signing key's kid and the JWE header gets the partner encryption key's kid (`.keyID(key.getKeyID())`).
+- **Receiving** (`JwkSetKeyProvider`): the receiver reads the kid from the JWE header and picks that key from `own-jwks` to decrypt, then reads the kid from the JWS header and picks that key from `peer-jwks` to verify.
+- **Checks:** an unknown kid fails with `KEY_NOT_FOUND`. A key whose JWK `use` does not match (a `sig` key offered for decryption, say) is also rejected. With no kid in the header or config, the provider uses the single key of that use and fails if there are several.
+- **Result of a failure:** REST answers 400, the Kafka deserializer throws `SerializationException` (route it to your error handler or DLT), and the JMS wrapper throws `JMSException`.
+- **Key loading:** `VaultKeyProvider` reads `own-jwks` and `peer-jwks` from Vault and re-reads them every 5 minutes (`mle.keys.vault.refresh-interval`), so new kids need no restart.
+
+Because every message names its keys, old and new kids can be loaded side by side during rotation and each message still finds the right key.
+
+### Who owns a kid
+
+The owner of the private key names its kid and publishes it with the public key.
+
+- Your signing kid (`orders-sig-2026q4`) and your encryption kid (`orders-enc-2026q4`) are yours. You put your signing kid in your JWS headers; partners put your encryption kid in the JWE headers of messages they send you.
+- A partner's kids are theirs. You only load them from their public JWKS into your `peer-jwks`.
+- So a message from A to B carries A's signing kid and B's encryption kid.
+
+Kids must be unique within one `peer-jwks`; the `<app>-` prefix handles that if app names are unique (for example, taken from your service registry). A kid is never reused for a different key.
+
+### When to send CSRs to Venafi
+
+Send CSRs right after `mle-keytool csr` and before `complete`, every time you need a new key pair:
+
+| Event | New CSRs? |
+| --- | --- |
+| First setup of an app, once per environment | Yes |
+| Rotation, about 30 days before the certs expire | Yes, with a new suffix |
+| Suspected key leak | Yes, at once; revoke the old certs in Venafi |
+| New partner | No. Send them your existing public JWKS |
+| Partner rotates their keys | No. Import their new public keys |
+
+### Rotation means new keys and a new kid
+
+`mle-keytool csr` always generates fresh key pairs, so a new CSR means new private keys, a new kid and the full flow again (see [Rotation](#rotation)). That is deliberate: fresh keys limit the damage if an old one ever leaked. With a one-year validity it happens about once a year per app per environment.
+
+To keep it painless:
+
+1. **Automate it (recommended).** One scheduled pipeline job per app runs `csr`, `vcert enroll`, `complete`, `vault kv patch` and publishes the public JWKS. Venafi's expiry alerts can trigger it.
+2. **Publish your public JWKS at a URL** so partners pick up new kids without an email exchange. The library cannot fetch a JWKS URL yet; that would be a small addition.
+3. **Re-certify the same key only for an urgent expiry.** A new CSR from the existing key (`openssl req -new -key <kid>-key.pem -out <kid>.csr -subj "/CN=<kid>..."`) keeps the kid, so partners need nothing, but the key never changes, which auditors may not accept for payments. `mle-keytool csr` cannot do this; it always makes new keys.
+
+### Choosing algorithms for payments
+
+Use sign + encrypt for payments, with RSA-3072 (default) or EC P-256. Measured with the project's JMH benchmarks on a 2.1 GHz VM ([PR #1](https://github.com/rupeshraut/message-level-encryption/pull/1)):
+
+| Option | Strength | Cost per side, small message | Fit for payments |
+| --- | --- | --- | --- |
+| RSA-3072, sign + encrypt (default) | 128-bit | about 2.8 ms per private-key operation, about 350 messages/s per core | Yes. Supported by every partner, HSM and Venafi |
+| EC P-256, sign + encrypt (`--ec`) | 128-bit | about 2x cheaper than RSA-3072 end to end | Yes. Check that partners support ECDH-ES |
+| RSA-2048, sign + encrypt | 112-bit | about 1 ms | Avoid. NIST disallows it after 2030 |
+| Encrypt only, any key | n/a | sender skips its private-key operation | No. Without a signature anyone with your public key can forge a message |
+
+A 100 KB payload adds about 2 to 3.5 ms with any key type. The signature is what proves a payment came from the partner unchanged, and with the signed `iat` and `jti` it also blocks replays.
 
 ## Option 1: mle-keytool (recommended)
 
@@ -285,5 +437,7 @@ Self-signed keys from `mle-keytool generate --self-signed` are for local develop
 ## Sources
 
 - `keytool/README.md` and the `keytool` module source in the project (checked 2026-12-13; `complete` and `import` tested against OpenSSL 3.0 keys and CSRs)
+- `core` module source: `JosePayloadProtector`, `JwkSetKeyProvider`, `VaultKeyProvider` (kid handling, checked 2026-12-13)
+- JMH benchmarks in [PR #1](https://github.com/rupeshraut/message-level-encryption/pull/1)
 - [vcert CLI for Certificate Manager, Self-Hosted](https://github.com/Venafi/vcert/blob/master/README-CLI-PLATFORM.md)
 - [vcert CLI for Certificate Manager, SaaS](https://github.com/Venafi/vcert/blob/master/README-CLI-CLOUD.md)

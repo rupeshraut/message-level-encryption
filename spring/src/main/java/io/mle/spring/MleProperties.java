@@ -16,6 +16,11 @@ import org.springframework.core.io.Resource;
  *   keys:
  *     own-jwks: file:/etc/mle/own.jwks.json
  *     peer-jwks: classpath:partner.jwks.json
+ *   routes:                       # several partners: one route per destination
+ *     - match: { kafka-topic: "payments.request" }
+ *       encrypt-to: payments-enc-2026q4
+ *     - match: { kafka-topic: "payments.response" }
+ *       accept-from: [ "payments-sig-*" ]
  * </pre>
  */
 @ConfigurationProperties(prefix = "mle")
@@ -43,6 +48,123 @@ public class MleProperties {
 
     private final Replay replay = new Replay();
 
+    /**
+     * Per-destination routes, first match wins: which partner key outbound payloads are encrypted to,
+     * which partner signing keys are accepted inbound, and per-destination switches. Destinations
+     * without a route use keys.encryption-key-id and accept any partner in the registry.
+     */
+    private java.util.List<RouteSpec> routes = new java.util.ArrayList<>();
+
+    private final Reply reply = new Reply();
+
+    public java.util.List<RouteSpec> getRoutes() { return routes; }
+    public void setRoutes(java.util.List<RouteSpec> routes) { this.routes = routes; }
+
+    /** How a reply (REST response) finds the requester's encryption key. */
+    public Reply getReply() { return reply; }
+
+    public static class RouteSpec {
+
+        /** Which destination this route is for. Set exactly one field. */
+        private final Match match = new Match();
+
+        /** kid of the partner's public encryption key (in peer-jwks) to encrypt outbound payloads to. */
+        private String encryptTo;
+
+        /** Signing kid patterns accepted inbound, e.g. payments-sig-*. Empty accepts any registered partner. */
+        private java.util.List<String> acceptFrom = new java.util.ArrayList<>();
+
+        /** Per-route switch on top of mle.enabled. Off sends in clear and accepts clear payloads. */
+        private boolean enabled = true;
+
+        /** Overrides mle.inbound-policy for this route. */
+        private InboundPolicy inboundPolicy;
+
+        /**
+         * Overrides mle.replay.max-age for this route. Kafka and MQ messages can legitimately be read
+         * late (lag, offset resets, DLT reprocessing): use the topic retention, or 0 to turn the age check off.
+         */
+        private java.time.Duration maxMessageAge;
+
+        /** Overrides mle.replay.detect-duplicates for this route (shared store via mle.replay.store). */
+        private Boolean detectDuplicates;
+
+        /**
+         * When ids are recorded on this route: on-receive, or after-processing (Kafka listener success,
+         * JMS commit), so a redelivery after a consumer crash is accepted. Overrides mle.replay.duplicate-marking.
+         */
+        private io.mle.core.DuplicateMarking duplicateMarking;
+
+        public io.mle.core.DuplicateMarking getDuplicateMarking() { return duplicateMarking; }
+        public void setDuplicateMarking(io.mle.core.DuplicateMarking duplicateMarking) { this.duplicateMarking = duplicateMarking; }
+
+        public java.time.Duration getMaxMessageAge() { return maxMessageAge; }
+        public void setMaxMessageAge(java.time.Duration maxMessageAge) { this.maxMessageAge = maxMessageAge; }
+        public Boolean getDetectDuplicates() { return detectDuplicates; }
+        public void setDetectDuplicates(Boolean detectDuplicates) { this.detectDuplicates = detectDuplicates; }
+
+        public Match getMatch() { return match; }
+        public String getEncryptTo() { return encryptTo; }
+        public void setEncryptTo(String encryptTo) { this.encryptTo = encryptTo; }
+        public java.util.List<String> getAcceptFrom() { return acceptFrom; }
+        public void setAcceptFrom(java.util.List<String> acceptFrom) { this.acceptFrom = acceptFrom; }
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public InboundPolicy getInboundPolicy() { return inboundPolicy; }
+        public void setInboundPolicy(InboundPolicy inboundPolicy) { this.inboundPolicy = inboundPolicy; }
+    }
+
+    /** Destination patterns: ** matches anything, * anything except /. */
+    public static class Match {
+        /** Kafka topic, e.g. payments.request or ledger.*. */
+        private String kafkaTopic;
+        /** JMS queue (IBM MQ, Solace), e.g. SETTLE.REQ. */
+        private String jmsQueue;
+        /** JMS topic. */
+        private String jmsTopic;
+        /** URL an HTTP client calls, e.g. https://cards.partner.com/**. */
+        private String url;
+        /** Request path the HTTP server receives, e.g. /payments/**. */
+        private String path;
+
+        public String getKafkaTopic() { return kafkaTopic; }
+        public void setKafkaTopic(String kafkaTopic) { this.kafkaTopic = kafkaTopic; }
+        public String getJmsQueue() { return jmsQueue; }
+        public void setJmsQueue(String jmsQueue) { this.jmsQueue = jmsQueue; }
+        public String getJmsTopic() { return jmsTopic; }
+        public void setJmsTopic(String jmsTopic) { this.jmsTopic = jmsTopic; }
+        public String getUrl() { return url; }
+        public void setUrl(String url) { this.url = url; }
+        public String getPath() { return path; }
+        public void setPath(String path) { this.path = path; }
+    }
+
+    public static class Reply {
+
+        /** Derive the reply key from the request's signer kid by replacing -sig- with -enc-, when that key exists. */
+        private boolean deriveFromSignerKid = true;
+
+        /** Explicit reply keys, checked first: signer kid pattern to partner encryption kid. */
+        private java.util.List<ReplyKey> keys = new java.util.ArrayList<>();
+
+        public boolean isDeriveFromSignerKid() { return deriveFromSignerKid; }
+        public void setDeriveFromSignerKid(boolean deriveFromSignerKid) { this.deriveFromSignerKid = deriveFromSignerKid; }
+        public java.util.List<ReplyKey> getKeys() { return keys; }
+        public void setKeys(java.util.List<ReplyKey> keys) { this.keys = keys; }
+    }
+
+    public static class ReplyKey {
+        /** Signer kid pattern, e.g. payments-sig-*. */
+        private String signer;
+        /** Partner encryption kid to encrypt replies to. */
+        private String encryptTo;
+
+        public String getSigner() { return signer; }
+        public void setSigner(String signer) { this.signer = signer; }
+        public String getEncryptTo() { return encryptTo; }
+        public void setEncryptTo(String encryptTo) { this.encryptTo = encryptTo; }
+    }
+
     /** Replay protection: message age window and duplicate detection. */
     public Replay getReplay() {
         return replay;
@@ -61,6 +183,57 @@ public class MleProperties {
          * cache for a single instance. Off by default: broker redelivery (Kafka/MQ) would be rejected.
          */
         private boolean detectDuplicates = false;
+
+        /**
+         * How long message ids are kept where no age window applies (a route with max-message-age 0).
+         * Should cover how late a message can legitimately arrive, e.g. the topic retention.
+         */
+        private java.time.Duration duplicateRetention = java.time.Duration.ofDays(7);
+
+        /**
+         * Where message ids are kept: in-memory (one instance only), jdbc (the app's DataSource) or
+         * redis (the app's StringRedisTemplate). A ReplayCache bean of the app wins over all three.
+         */
+        private Store store = Store.IN_MEMORY;
+
+        /** When message ids are recorded where a route does not say: on-receive or after-processing. */
+        private io.mle.core.DuplicateMarking duplicateMarking = io.mle.core.DuplicateMarking.ON_RECEIVE;
+
+        public io.mle.core.DuplicateMarking getDuplicateMarking() { return duplicateMarking; }
+        public void setDuplicateMarking(io.mle.core.DuplicateMarking duplicateMarking) { this.duplicateMarking = duplicateMarking; }
+
+        private final Jdbc jdbc = new Jdbc();
+
+        private final Redis redis = new Redis();
+
+        public java.time.Duration getDuplicateRetention() { return duplicateRetention; }
+        public void setDuplicateRetention(java.time.Duration duplicateRetention) { this.duplicateRetention = duplicateRetention; }
+        public Store getStore() { return store; }
+        public void setStore(Store store) { this.store = store; }
+        public Jdbc getJdbc() { return jdbc; }
+        public Redis getRedis() { return redis; }
+
+        public enum Store { IN_MEMORY, JDBC, REDIS }
+
+        public static class Jdbc {
+            /** Table with columns jti VARCHAR(128) PRIMARY KEY, expires_at BIGINT. */
+            private String table = "mle_replay";
+            /** Create the table at startup if it is missing. Prefer your migration tool in production. */
+            private boolean initializeSchema = false;
+
+            public String getTable() { return table; }
+            public void setTable(String table) { this.table = table; }
+            public boolean isInitializeSchema() { return initializeSchema; }
+            public void setInitializeSchema(boolean initializeSchema) { this.initializeSchema = initializeSchema; }
+        }
+
+        public static class Redis {
+            /** Prefix of the keys holding message ids. */
+            private String keyPrefix = "mle:jti:";
+
+            public String getKeyPrefix() { return keyPrefix; }
+            public void setKeyPrefix(String keyPrefix) { this.keyPrefix = keyPrefix; }
+        }
 
         public java.time.Duration getMaxAge() { return maxAge; }
         public void setMaxAge(java.time.Duration maxAge) { this.maxAge = maxAge; }
@@ -134,7 +307,10 @@ public class MleProperties {
         /** kid (or key store alias) of the own signing key. Optional when there is only one. */
         private String signingKeyId;
 
-        /** kid (or trust store alias) of the peer encryption key. Optional when there is only one. */
+        /**
+         * kid (or trust store alias) of the default peer encryption key. Optional when there is only
+         * one. Routes (mle.routes[].encrypt-to) override it per destination.
+         */
         private String encryptionKeyId;
 
         private final Store keyStore = new Store();

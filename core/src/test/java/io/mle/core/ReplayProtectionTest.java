@@ -147,10 +147,13 @@ class ReplayProtectionTest {
     }
 
     @Test
-    void replayCacheWithoutAgeIsAConfigError() {
-        assertThatThrownBy(() -> PayloadProtector.builder().keyProvider(parties.bob())
-                .maxMessageAge(Duration.ZERO).replayCache(new InMemoryReplayCache()).build())
-                .isInstanceOf(IllegalStateException.class);
+    void replayCacheWithoutAgeKeepsIdsForTheRetentionPeriod() {
+        PayloadProtector bob = PayloadProtector.builder().keyProvider(parties.bob())
+                .maxMessageAge(Duration.ZERO).replayCache(new InMemoryReplayCache()).build();
+        String jose = PayloadProtector.builder().keyProvider(parties.alice()).build().protect("x".getBytes());
+        bob.unprotect(jose);
+        assertThatThrownBy(() -> bob.unprotect(jose)).isInstanceOf(MleException.class)
+                .extracting("reason").isEqualTo(MleException.Reason.REPLAYED);
     }
 
     private static void assertReason(org.assertj.core.api.ThrowableAssert.ThrowingCallable call, Reason reason) {

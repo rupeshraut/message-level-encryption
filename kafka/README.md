@@ -41,6 +41,14 @@ your error handler / DLT instead of blocking the partition.
 | `mle.enabled` | `true` | Global switch (shared spring module) |
 | `mle.kafka.enabled` | `true` | Register the Kafka wrapping at all |
 
+## Several partners
+
+Each record is protected for its topic. With `mle.routes` (or a `Routes` bean), `payments.request` is
+encrypted to the payments partner, `ledger.*` to the ledger partner, and `payments.response` only accepts
+records signed by `payments-sig-*` (others fail with `SerializationException`, cause reason
+`SENDER_NOT_ALLOWED`, so `ErrorHandlingDeserializer` sends them to the DLT). See
+[docs/multi-partner.md](../docs/multi-partner.md).
+
 ## On / off
 
 * Global: the core switch (`MleSwitch`, or `mle.enabled`). Off means records are sent in clear.
@@ -53,8 +61,31 @@ your error handler / DLT instead of blocking the partition.
 ## Message age (replay protection)
 
 Core signs `iat` and `jti` into every message and, by default, rejects messages older than 5 minutes
-(plus 60 s clock skew) with `MleException` reason `EXPIRED`. Messaging is asynchronous: consumer lag,
-a stopped consumer or messages parked on a queue can easily exceed that. For Kafka and MQ consumers,
-raise the limit to the longest backlog you accept (`mle.replay.max-age`, or
-`PayloadProtector.Builder.maxMessageAge(Duration)`; `null`/0 turns the check off). Keep duplicate
-detection (`ReplayCache`) off for these transports, because broker redelivery would trip it.
+(plus 60 s clock skew) with `MleException` reason `EXPIRED`. That fits REST, but Kafka and MQ messages
+are read late on purpose: consumer lag, offset resets, a new consumer group, DLT reprocessing. Give
+those destinations their own window per route, as long as the topic retention, or 0 to turn the age
+check off, and catch duplicates with the `jti` check on a shared store instead:
+
+```yaml
+mle:
+  replay:
+    max-age: 5m                 # REST and anything without a route
+    store: redis                # or jdbc; shared across pods
+  routes:
+    - match: { kafka-topic: "orders.*.DLT" }   # before the wider pattern: first match wins
+      max-message-age: 0
+      detect-duplicates: false
+    - match: { kafka-topic: "orders.*" }
+      max-message-age: 7d
+      detect-duplicates: true
+      duplicate-marking: after-processing
+```
+
+Set `duplicate-marking: after-processing` on those routes so a message redelivered after a consumer
+crash is accepted again: the deserializer only checks the `jti` and leaves it in the record header
+`mle-replay-pending`, and the id is recorded when the listener succeeds. With Spring Kafka this is
+automatic (a record and batch interceptor is added to listener container factories, next to your own).
+With the plain consumer, call `new MleKafkaReplay(protector).confirmProcessed(record)` after handling
+each record, before committing. A crash after success but before the offset commit still redelivers a
+recorded id, which is then rejected as `REPLAYED` and goes to the DLT.
+See [docs/multi-partner.md](../docs/multi-partner.md#message-age-and-duplicates-per-route).

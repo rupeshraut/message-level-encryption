@@ -1,6 +1,7 @@
 package io.mle.kafka;
 
 import io.mle.core.PayloadProtector;
+import io.mle.core.route.Destination;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Objects;
@@ -15,6 +16,10 @@ import org.apache.kafka.common.serialization.Serializer;
  * <p>Why a serializer and not a {@code ProducerInterceptor}: Kafka catches and only logs exceptions
  * thrown by interceptors and then sends the original record, so a failed encryption would leak the
  * plaintext. A serializer failure aborts the send instead.
+ *
+ * <p>Each record is encrypted for its topic: the protector's routes pick the partner key
+ * ({@code payments.request} to {@code payments-enc-...}, {@code ledger.*} to {@code ledger-enc-...}),
+ * and a route can switch protection off for a topic. Unrouted topics use the default key.
  *
  * <p>Use it without Spring:
  * <pre>{@code
@@ -63,23 +68,27 @@ public class MleSerializer<T> implements Serializer<T> {
     @Override
     public byte[] serialize(String topic, T data) {
         // No headers available: the value is still protected, the consumer detects it by its JOSE shape.
-        return protect(delegate.serialize(topic, data), null);
+        return protect(topic, delegate.serialize(topic, data), null);
     }
 
     @Override
     public byte[] serialize(String topic, Headers headers, T data) {
-        return protect(delegate.serialize(topic, headers, data), headers);
+        return protect(topic, delegate.serialize(topic, headers, data), headers);
     }
 
-    private byte[] protect(byte[] plain, Headers headers) {
+    private byte[] protect(String topic, byte[] plain, Headers headers) {
         String header = isKey ? MleKafkaConfig.KEY_HEADER : MleKafkaConfig.HEADER;
         if (headers != null) {
             headers.remove(header); // never trust a marker set by the caller
         }
-        if (plain == null || !enabled || !protector.isEnabled()) {
+        if (plain == null || !enabled) {
             return plain; // null = tombstone, keep it so log compaction still works
         }
-        byte[] out = protector.protect(plain).getBytes(StandardCharsets.US_ASCII);
+        Destination destination = Destination.kafkaTopic(topic);
+        if (!protector.isEnabled(destination)) {
+            return plain;
+        }
+        byte[] out = protector.protect(destination, plain).getBytes(StandardCharsets.US_ASCII);
         if (headers != null) {
             headers.add(header, MleKafkaConfig.HEADER_VALUE.getBytes(StandardCharsets.US_ASCII));
         }

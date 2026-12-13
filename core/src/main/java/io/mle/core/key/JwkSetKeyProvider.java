@@ -8,7 +8,9 @@ import com.nimbusds.jose.jwk.KeyUse;
 import com.nimbusds.jose.jwk.OctetSequenceKey;
 import io.mle.core.MleException;
 import io.mle.core.MleException.Reason;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
 
@@ -20,6 +22,11 @@ import java.util.function.Supplier;
  * <p>Several own keys can be held at once, so a receiver keeps decrypting with an old key while
  * senders move to a new one (rotation by kid). The sets are read through {@link Supplier}s, so a
  * caller can reload them (for example from a file or a JWKS URL) without rebuilding anything.
+ *
+ * <p>The peer set is the partner registry: it can hold the public keys of many partners, and
+ * {@link #encryptionKey(String)} picks one by kid. Each set is indexed by kid once per instance the
+ * supplier returns, and peer keys are reduced to their public part once, so lookups are a map get
+ * and return the same {@link JWK} instance until the set is reloaded.
  */
 public final class JwkSetKeyProvider implements KeyProvider {
 
@@ -27,6 +34,8 @@ public final class JwkSetKeyProvider implements KeyProvider {
     private final Supplier<JWKSet> peerKeys;
     private final String signingKeyId;
     private final String encryptionKeyId;
+    private volatile Index ownIndex;
+    private volatile Index peerIndex;
 
     private JwkSetKeyProvider(Builder b) {
         this.ownKeys = Objects.requireNonNull(b.ownKeys, "ownKeys");
@@ -41,34 +50,83 @@ public final class JwkSetKeyProvider implements KeyProvider {
 
     @Override
     public JWK signingKey() {
-        JWK key = select(ownKeys.get(), signingKeyId, KeyUse.SIGNATURE, "own signing");
+        JWK key = select(own(), signingKeyId, KeyUse.SIGNATURE, "own signing");
         requirePrivate(key, "signing");
         return key;
     }
 
     @Override
     public JWK encryptionKey() {
-        return publicPart(select(peerKeys.get(), encryptionKeyId, KeyUse.ENCRYPTION, "peer encryption"));
+        return select(peer(), encryptionKeyId, KeyUse.ENCRYPTION, "peer encryption");
+    }
+
+    @Override
+    public JWK encryptionKey(String kid) {
+        return select(peer(), kid != null ? kid : encryptionKeyId, KeyUse.ENCRYPTION, "peer encryption");
     }
 
     @Override
     public JWK verificationKey(JWSHeader header) {
-        return publicPart(select(peerKeys.get(), header.getKeyID(), KeyUse.SIGNATURE, "peer verification"));
+        return select(peer(), header.getKeyID(), KeyUse.SIGNATURE, "peer verification");
     }
 
     @Override
     public JWK decryptionKey(JWEHeader header) {
-        JWK key = select(ownKeys.get(), header.getKeyID(), KeyUse.ENCRYPTION, "own decryption");
+        JWK key = select(own(), header.getKeyID(), KeyUse.ENCRYPTION, "own decryption");
         requirePrivate(key, "decryption");
         return key;
     }
 
-    private static JWK select(JWKSet set, String kid, KeyUse use, String what) {
-        if (set == null) {
+    private Index own() {
+        JWKSet set = ownKeys.get();
+        Index i = ownIndex;
+        if (i == null || i.source != set) {
+            i = new Index(set, false);
+            ownIndex = i;
+        }
+        return i;
+    }
+
+    private Index peer() {
+        JWKSet set = peerKeys.get();
+        Index i = peerIndex;
+        if (i == null || i.source != set) {
+            i = new Index(set, true);
+            peerIndex = i;
+        }
+        return i;
+    }
+
+    /** A key set indexed by kid; the first key wins when kids repeat, as in {@link JWKSet#getKeyByKeyId}. */
+    private static final class Index {
+        final JWKSet source;
+        final List<JWK> keys;
+        final Map<String, JWK> byKid;
+
+        Index(JWKSet source, boolean publicOnly) {
+            this.source = source;
+            if (source == null) {
+                this.keys = null;
+                this.byKid = Map.of();
+                return;
+            }
+            this.keys = source.getKeys().stream().map(k -> publicOnly ? publicPart(k) : k).toList();
+            Map<String, JWK> map = new HashMap<>();
+            for (JWK k : keys) {
+                if (k.getKeyID() != null) {
+                    map.putIfAbsent(k.getKeyID(), k);
+                }
+            }
+            this.byKid = Map.copyOf(map);
+        }
+    }
+
+    private static JWK select(Index set, String kid, KeyUse use, String what) {
+        if (set.keys == null) {
             throw new MleException(Reason.KEY_NOT_FOUND, "No " + what + " key set configured");
         }
         if (kid != null) {
-            JWK key = set.getKeyByKeyId(kid);
+            JWK key = set.byKid.get(kid);
             if (key == null) {
                 throw new MleException(Reason.KEY_NOT_FOUND, "No " + what + " key with kid '" + kid + "'");
             }
@@ -78,7 +136,7 @@ public final class JwkSetKeyProvider implements KeyProvider {
             }
             return key;
         }
-        List<JWK> candidates = set.getKeys().stream()
+        List<JWK> candidates = set.keys.stream()
                 .filter(k -> k.getKeyUse() == null || use.equals(k.getKeyUse()))
                 .toList();
         if (candidates.size() != 1) {
@@ -90,7 +148,7 @@ public final class JwkSetKeyProvider implements KeyProvider {
 
     /** Public part of an asymmetric key; shared secret (oct) keys are returned as they are. */
     static JWK publicPart(JWK key) {
-        return key instanceof OctetSequenceKey ? key : key.toPublicJWK();
+        return key instanceof OctetSequenceKey || !key.isPrivate() ? key : key.toPublicJWK();
     }
 
     static JWKSet publicPart(JWKSet set) {
@@ -145,7 +203,10 @@ public final class JwkSetKeyProvider implements KeyProvider {
             return this;
         }
 
-        /** kid of the peer key used for encryption. Optional when only one peer encryption key exists. */
+        /**
+         * kid of the default peer key used for encryption. Optional when only one peer encryption key
+         * exists. Routes ({@link io.mle.core.route.Route#encryptTo}) override it per destination.
+         */
         public Builder encryptionKeyId(String kid) {
             this.encryptionKeyId = kid;
             return this;

@@ -48,6 +48,17 @@ public final class InMemoryReplayCache implements ReplayCache {
         return false;
     }
 
+    @Override
+    public boolean isSeen(String messageId) {
+        Instant exp = seen.get(messageId);
+        return exp != null && !exp.isBefore(clock.instant());
+    }
+
+    @Override
+    public boolean supportsLookup() {
+        return true;
+    }
+
     int size() {
         return seen.size();
     }

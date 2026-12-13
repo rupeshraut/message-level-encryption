@@ -44,6 +44,13 @@ is already wrapped is left alone, so nothing is encrypted twice.
 | `mle.mq.enabled` | `true` | Register the JMS wrapping at all |
 | `mle.mq.connection-factory-beans` | all | Comma list of bean names to wrap |
 
+## Several partners
+
+Each message is protected for its queue or topic: the producer's destination (or the one passed to
+`send`) picks the partner key, and inbound messages are checked against the allow-list of
+`getJMSDestination()`. Configure with `mle.routes` entries using `jms-queue` or `jms-topic`. See
+[docs/multi-partner.md](../docs/multi-partner.md).
+
 ## On / off and failures
 
 Same rules as Kafka: off sends in clear, protected messages are always decrypted, clear messages are
@@ -60,8 +67,30 @@ Solace needs a Docker host that allows a 1M open-files limit; skip it with `-Dml
 ## Message age (replay protection)
 
 Core signs `iat` and `jti` into every message and, by default, rejects messages older than 5 minutes
-(plus 60 s clock skew) with `MleException` reason `EXPIRED`. Messaging is asynchronous: consumer lag,
-a stopped consumer or messages parked on a queue can easily exceed that. For Kafka and MQ consumers,
-raise the limit to the longest backlog you accept (`mle.replay.max-age`, or
-`PayloadProtector.Builder.maxMessageAge(Duration)`; `null`/0 turns the check off). Keep duplicate
-detection (`ReplayCache`) off for these transports, because broker redelivery would trip it.
+(plus 60 s clock skew) with `MleException` reason `EXPIRED`. That fits REST, but Kafka and MQ messages
+are read late on purpose: consumer lag, offset resets, a new consumer group, DLT reprocessing. Give
+those destinations their own window per route, as long as the topic retention, or 0 to turn the age
+check off, and catch duplicates with the `jti` check on a shared store instead:
+
+```yaml
+mle:
+  replay:
+    max-age: 5m                 # REST and anything without a route
+    store: redis                # or jdbc; shared across pods
+  routes:
+    - match: { jms-queue: "ORDERS.BACKOUT" }   # before the wider pattern: first match wins
+      max-message-age: 0
+      detect-duplicates: false
+    - match: { jms-queue: "ORDERS.*" }
+      max-message-age: 7d
+      detect-duplicates: true
+      duplicate-marking: after-processing
+```
+
+Set `duplicate-marking: after-processing` on those routes so a message redelivered after a consumer
+crash or rollback is accepted again. The wrapper checks the `jti` on receive and records it when
+processing succeeded: on `commit()` in a transacted session (Spring `DefaultMessageListenerContainer`
+with `sessionTransacted=true`, the usual IBM MQ setup), on `acknowledge()` of a CLIENT_ACKNOWLEDGE
+`JMSContext`, or when `onMessage` returns for a non-transacted listener. A rollback drops it. In other
+acknowledge modes the message is acknowledged on receive, so the id is recorded then.
+See [docs/multi-partner.md](../docs/multi-partner.md#message-age-and-duplicates-per-route).

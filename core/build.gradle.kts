@@ -6,4 +6,6 @@ dependencies {
     api(libs.nimbus.jose.jwt)
     implementation(libs.slf4j.api)
     testRuntimeOnly(libs.slf4j.simple)
+    testImplementation(platform(libs.spring.boot.dependencies))
+    testImplementation("com.h2database:h2")
 }

@@ -4,6 +4,8 @@ import com.nimbusds.jose.EncryptionMethod;
 import com.nimbusds.jose.JWEAlgorithm;
 import com.nimbusds.jose.JWSAlgorithm;
 import io.mle.core.key.KeyProvider;
+import io.mle.core.route.Destination;
+import io.mle.core.route.Routes;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Map;
@@ -70,6 +72,90 @@ public interface PayloadProtector {
         throw new MleException(MleException.Reason.UNPROTECTED_PAYLOAD, "Inbound payload is not a JOSE object");
     }
 
+    // ---------------------------------------------------------------- per destination
+    //
+    // Transports call these with the Kafka topic, JMS destination or URL of each message, so one
+    // application can talk to several partners. The defaults ignore the destination, which keeps
+    // custom PayloadProtector implementations working; the built-in one applies its Routes.
+
+    /** Routes this protector applies. Empty unless configured with {@link Builder#routes}. */
+    default Routes routes() {
+        return Routes.none();
+    }
+
+    /** Global switch AND the route's own switch for {@code destination}. */
+    default boolean isEnabled(Destination destination) {
+        return isEnabled();
+    }
+
+    /** The route's inbound policy for {@code destination}; OPTIONAL when the route is switched off. */
+    default InboundPolicy inboundPolicy(Destination destination) {
+        return inboundPolicy();
+    }
+
+    /** Protects for {@code destination}: encrypts to the partner key of its route (or the default key). */
+    default String protect(Destination destination, byte[] payload) {
+        return protect(destination, payload, Map.of());
+    }
+
+    default String protect(Destination destination, byte[] payload, Map<String, Object> headers) {
+        return protect(payload, headers);
+    }
+
+    /**
+     * Encrypts to the peer key {@code recipientKeyId} (from the partner registry), whatever the
+     * configured default. {@code null} means the default key.
+     */
+    default String protectFor(String recipientKeyId, byte[] payload, Map<String, Object> headers) {
+        if (recipientKeyId == null) {
+            return protect(payload, headers);
+        }
+        throw new UnsupportedOperationException(getClass().getName() + " cannot encrypt to a chosen key");
+    }
+
+    /**
+     * Unprotects a payload received on {@code destination} and checks its signer against the route's
+     * allow-list ({@link io.mle.core.route.Route#acceptFrom}); a signer not on it is rejected with
+     * reason {@code SENDER_NOT_ALLOWED}.
+     */
+    default UnprotectedPayload unprotectWithHeaders(Destination destination, String jose) {
+        return unprotectWithHeaders(jose);
+    }
+
+    /**
+     * Records the message id of a payload whose route marks ids only after processing
+     * ({@link DuplicateMarking#AFTER_PROCESSING}). Call it when the listener has finished
+     * successfully; the Kafka and JMS integrations do it for you. No-op for {@code null}.
+     */
+    default void confirmProcessed(PendingReplayMark mark) {
+    }
+
+    /** {@link #acceptInbound(String)} with the destination's route (policy and sender allow-list). */
+    default UnprotectedPayload acceptInbound(Destination destination, String value) {
+        if (looksLikeJose(value)) {
+            return unprotectWithHeaders(destination, value);
+        }
+        if (inboundPolicy(destination) == InboundPolicy.OPTIONAL) {
+            byte[] raw = value == null ? new byte[0] : value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            return new UnprotectedPayload(raw, Map.of(), null, false, false);
+        }
+        throw new MleException(MleException.Reason.UNPROTECTED_PAYLOAD, "Inbound payload is not a JOSE object");
+    }
+
+    /**
+     * Protects a reply to {@code request} (for example a REST response), encrypting it to the key of
+     * whoever signed the request. See {@link Routes} for how that key is found. {@code request} may be
+     * {@code null} (a bodiless request), in which case the route of {@code destination} decides.
+     */
+    default String protectReply(Destination destination, UnprotectedPayload request, byte[] payload) {
+        return protectReply(destination, request, payload, Map.of());
+    }
+
+    default String protectReply(Destination destination, UnprotectedPayload request, byte[] payload,
+                                Map<String, Object> headers) {
+        return protect(destination, payload, headers);
+    }
+
     /**
      * Cheap structural check (no crypto) for whether {@code value} looks like a JWS or JWE compact
      * serialization. Interceptors use it with {@link InboundPolicy#OPTIONAL}.
@@ -101,7 +187,11 @@ public interface PayloadProtector {
         Duration maxMessageAge = Duration.ofMinutes(5);
         Duration clockSkew = Duration.ofSeconds(60);
         ReplayCache replayCache;
+        Duration duplicateRetention = Duration.ofDays(7);
+        Boolean detectDuplicates;
+        DuplicateMarking duplicateMarking = DuplicateMarking.ON_RECEIVE;
         Clock clock = Clock.systemUTC();
+        Routes routes = Routes.none();
 
         private Builder() {
         }
@@ -192,10 +282,53 @@ public interface PayloadProtector {
         /**
          * Replay protection, part 2: rejects a {@code jti} seen before within the age window, with
          * reason {@code REPLAYED}. Off by default; use {@link InMemoryReplayCache} for one instance
-         * or a shared implementation for several. Requires {@link #maxMessageAge}.
+         * or a shared one ({@link JdbcReplayCache}, {@link SetIfAbsentReplayCache} for Redis) for
+         * several instances. Also used by routes that turn duplicate detection on
+         * ({@link io.mle.core.route.Route#detectDuplicates}). Ids are kept until the message's age
+         * window ends, or for {@link #duplicateRetention} where there is no age window.
          */
         public Builder replayCache(ReplayCache replayCache) {
             this.replayCache = replayCache;
+            return this;
+        }
+
+        /**
+         * Global duplicate check. Defaults to on when a {@link #replayCache} is set. Turn it off to use
+         * the cache only on routes that ask for it ({@link io.mle.core.route.Route#detectDuplicates}).
+         */
+        public Builder detectDuplicates(boolean detect) {
+            this.detectDuplicates = detect;
+            return this;
+        }
+
+        /**
+         * When the duplicate check records ids, for destinations whose route does not say. Defaults to
+         * {@link DuplicateMarking#ON_RECEIVE}.
+         */
+        public Builder duplicateMarking(DuplicateMarking marking) {
+            this.duplicateMarking = Objects.requireNonNull(marking, "marking");
+            return this;
+        }
+
+        /**
+         * How long message ids are remembered where no age window applies (age check off globally or on
+         * a route). Should cover how late a message can legitimately arrive, e.g. the topic retention.
+         * Defaults to 7 days.
+         */
+        public Builder duplicateRetention(Duration retention) {
+            if (retention == null || retention.isNegative() || retention.isZero()) {
+                throw new IllegalArgumentException("duplicateRetention must be positive");
+            }
+            this.duplicateRetention = retention;
+            return this;
+        }
+
+        /**
+         * Per-destination partner keys, sender allow-lists and switches, for applications that talk to
+         * several partners. Destinations without a route use the defaults. Defaults to no routes.
+         */
+        public Builder routes(Routes routes) {
+            this.routes = Objects.requireNonNull(routes, "routes");
             return this;
         }
 
@@ -206,8 +339,21 @@ public interface PayloadProtector {
         }
 
         public PayloadProtector build() {
-            if (replayCache != null && (maxMessageAge == null || maxMessageAge.isZero())) {
-                throw new IllegalStateException("replayCache needs a maxMessageAge to bound how long ids are kept");
+            if (replayCache == null && Boolean.TRUE.equals(detectDuplicates)) {
+                throw new IllegalStateException("detectDuplicates needs a replayCache");
+            }
+            boolean deferred = duplicateMarking == DuplicateMarking.AFTER_PROCESSING
+                    || routes.routes().stream().anyMatch(r -> r.duplicateMarkingOverride() == DuplicateMarking.AFTER_PROCESSING);
+            if (deferred && replayCache != null && !replayCache.supportsLookup()) {
+                throw new IllegalStateException("DuplicateMarking.AFTER_PROCESSING needs a ReplayCache that supports isSeen; "
+                        + replayCache.getClass().getName() + " does not");
+            }
+            if (replayCache == null) {
+                for (io.mle.core.route.Route r : routes.routes()) {
+                    if (Boolean.TRUE.equals(r.detectDuplicatesOverride())) {
+                        throw new IllegalStateException(r + " turns duplicate detection on, but no replayCache is set");
+                    }
+                }
             }
             Objects.requireNonNull(keyProvider, "keyProvider is required");
             return new JosePayloadProtector(this);

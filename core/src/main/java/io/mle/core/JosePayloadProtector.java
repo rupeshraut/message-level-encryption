@@ -33,6 +33,9 @@ import com.nimbusds.jose.jwk.OctetSequenceKey;
 import com.nimbusds.jose.jwk.RSAKey;
 import io.mle.core.MleException.Reason;
 import io.mle.core.key.KeyProvider;
+import io.mle.core.route.Destination;
+import io.mle.core.route.Route;
+import io.mle.core.route.Routes;
 import java.text.ParseException;
 import java.time.Clock;
 import java.time.Duration;
@@ -41,6 +44,7 @@ import java.util.LinkedHashMap;
 import java.util.UUID;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import org.slf4j.Logger;
@@ -73,7 +77,12 @@ final class JosePayloadProtector implements PayloadProtector {
     private final Duration maxAge;
     private final Duration skew;
     private final ReplayCache replayCache;
+    private final Duration duplicateRetention;
+    private final boolean detectDuplicates;
+    private final DuplicateMarking duplicateMarking;
     private final Clock clock;
+    private final Routes routes;
+    private final CryptoCache crypto = new CryptoCache();
 
     JosePayloadProtector(PayloadProtector.Builder b) {
         this.keys = b.keyProvider;
@@ -89,7 +98,11 @@ final class JosePayloadProtector implements PayloadProtector {
         this.maxAge = b.maxMessageAge == null || b.maxMessageAge.isZero() ? null : b.maxMessageAge;
         this.skew = b.clockSkew;
         this.replayCache = b.replayCache;
+        this.duplicateRetention = b.duplicateRetention;
+        this.detectDuplicates = b.detectDuplicates != null ? b.detectDuplicates : b.replayCache != null;
+        this.duplicateMarking = b.duplicateMarking;
         this.clock = b.clock;
+        this.routes = b.routes;
     }
 
     @Override
@@ -107,10 +120,92 @@ final class JosePayloadProtector implements PayloadProtector {
         return mode;
     }
 
+    @Override
+    public Routes routes() {
+        return routes;
+    }
+
+    // ----------------------------------------------------------------- routing
+
+    @Override
+    public boolean isEnabled(Destination destination) {
+        return isEnabled() && routes.resolve(destination).map(Route::isEnabled).orElse(true);
+    }
+
+    @Override
+    public InboundPolicy inboundPolicy(Destination destination) {
+        Optional<Route> route = routes.resolve(destination);
+        if (route.isPresent() && !route.get().isEnabled()) {
+            return InboundPolicy.OPTIONAL; // a switched-off route accepts clear payloads
+        }
+        return route.map(Route::inboundPolicyOverride).orElse(inboundPolicy);
+    }
+
+    @Override
+    public String protect(Destination destination, byte[] payload, Map<String, Object> headers) {
+        return protectFor(routes.resolve(destination).map(Route::encryptToKeyId).orElse(null), payload, headers);
+    }
+
+    @Override
+    public UnprotectedPayload unprotectWithHeaders(Destination destination, String jose) {
+        Optional<Route> route = routes.resolve(destination);
+        UnprotectedPayload result = unprotect(jose, route.orElse(null));
+        if (route.isPresent() && !route.get().accepts(result.signerKeyId())) {
+            throw new MleException(Reason.SENDER_NOT_ALLOWED, "Signer '" + result.signerKeyId()
+                    + "' is not allowed on " + destination + " (accepts " + route.get().acceptFromPatterns() + ")");
+        }
+        return result;
+    }
+
+    @Override
+    public String protectReply(Destination destination, UnprotectedPayload request, byte[] payload,
+                               Map<String, Object> headers) {
+        return protectFor(replyKeyId(destination, request), payload, headers);
+    }
+
+    /** Explicit mapping, then -sig- to -enc- derivation (if that key exists), then the route, then the default. */
+    String replyKeyId(Destination destination, UnprotectedPayload request) {
+        String signer = request == null ? null : request.signerKeyId();
+        String kid = routes.explicitReplyKey(signer);
+        if (kid != null) {
+            return kid;
+        }
+        String derived = routes.derivedReplyKey(signer);
+        if (derived != null && hasPeerEncryptionKey(derived)) {
+            return derived;
+        }
+        return routes.resolve(destination).map(Route::encryptToKeyId).orElse(null);
+    }
+
+    private boolean hasPeerEncryptionKey(String kid) {
+        try {
+            keys.encryptionKey(kid);
+            return true;
+        } catch (MleException e) {
+            return false;
+        }
+    }
+
+    @Override
+    public void confirmProcessed(PendingReplayMark mark) {
+        if (mark == null || replayCache == null) {
+            return;
+        }
+        if (!replayCache.markIfFirstSeen(mark.messageId(), mark.expiresAt())) {
+            log.warn("Message id {} was processed more than once (two consumers handled it at the same time)",
+                    mark.messageId());
+        }
+    }
+
     // ---------------------------------------------------------------- outbound
 
     @Override
     public String protect(byte[] payload, Map<String, Object> headers) {
+        return protectFor(null, payload, headers);
+    }
+
+    @Override
+    public String protectFor(String recipientKeyId, byte[] payload, Map<String, Object> headers) {
         Objects.requireNonNull(payload, "payload");
         Objects.requireNonNull(headers, "headers");
         rejectRegisteredNames(headers);
@@ -119,8 +214,9 @@ final class JosePayloadProtector implements PayloadProtector {
         withReplayFields.put(MESSAGE_ID, UUID.randomUUID().toString());
         return switch (mode) {
             case SIGN_ONLY -> sign(payload, withReplayFields);
-            case ENCRYPT_ONLY -> encrypt(new Payload(payload), null, withReplayFields);
-            case SIGN_THEN_ENCRYPT -> encrypt(new Payload(sign(payload, withReplayFields)), NESTED_CONTENT_TYPE, Map.of());
+            case ENCRYPT_ONLY -> encrypt(new Payload(payload), null, withReplayFields, recipientKeyId);
+            case SIGN_THEN_ENCRYPT ->
+                    encrypt(new Payload(sign(payload, withReplayFields)), NESTED_CONTENT_TYPE, Map.of(), recipientKeyId);
         };
     }
 
@@ -133,15 +229,15 @@ final class JosePayloadProtector implements PayloadProtector {
                 .build();
         JWSObject jws = new JWSObject(header, new Payload(payload));
         try {
-            jws.sign(signer(key));
+            jws.sign(crypto.get("sign", alg.getName(), key, JosePayloadProtector::signer));
         } catch (JOSEException e) {
             throw new MleException(Reason.PROTECTION_FAILED, "Signing with " + alg + " failed: " + e.getMessage(), e);
         }
         return jws.serialize();
     }
 
-    private String encrypt(Payload payload, String contentType, Map<String, Object> headers) {
-        JWK key = keys.encryptionKey();
+    private String encrypt(Payload payload, String contentType, Map<String, Object> headers, String recipientKeyId) {
+        JWK key = recipientKeyId == null ? keys.encryptionKey() : keys.encryptionKey(recipientKeyId);
         JWEAlgorithm alg = jweAlgorithm != null ? jweAlgorithm : Algorithms.defaultJweAlgorithm(key);
         JWEHeader header = new JWEHeader.Builder(alg, encryptionMethod)
                 .keyID(key.getKeyID())
@@ -150,7 +246,7 @@ final class JosePayloadProtector implements PayloadProtector {
                 .build();
         JWEObject jwe = new JWEObject(header, payload);
         try {
-            jwe.encrypt(encrypter(key, alg));
+            jwe.encrypt(crypto.get("encrypt", alg.getName(), key, k -> encrypter(k, alg)));
         } catch (JOSEException e) {
             throw new MleException(Reason.PROTECTION_FAILED,
                     "Encryption with " + alg + "/" + encryptionMethod + " failed: " + e.getMessage(), e);
@@ -162,6 +258,10 @@ final class JosePayloadProtector implements PayloadProtector {
 
     @Override
     public UnprotectedPayload unprotectWithHeaders(String jose) {
+        return unprotect(jose, null);
+    }
+
+    private UnprotectedPayload unprotect(String jose, Route route) {
         if (jose == null || jose.isBlank()) {
             throw new MleException(Reason.MALFORMED, "Empty JOSE input");
         }
@@ -171,13 +271,13 @@ final class JosePayloadProtector implements PayloadProtector {
             return switch (mode) {
                 case SIGN_ONLY -> {
                     expectParts(dots, 2, "JWS");
-                    yield checkFreshness(verify(compact, false));
+                    yield checkFreshness(verify(compact, false), route);
                 }
                 case ENCRYPT_ONLY -> {
                     expectParts(dots, 4, "JWE");
                     JWEObject jwe = decrypt(compact);
                     yield checkFreshness(new UnprotectedPayload(jwe.getPayload().toBytes(),
-                            jwe.getHeader().getCustomParams(), null, false, true));
+                            jwe.getHeader().getCustomParams(), null, false, true), route);
                 }
                 case SIGN_THEN_ENCRYPT -> {
                     expectParts(dots, 4, "JWE");
@@ -186,7 +286,7 @@ final class JosePayloadProtector implements PayloadProtector {
                     if (countDots(inner) != 2) {
                         throw new MleException(Reason.MALFORMED, "Decrypted content is not a signed JWS");
                     }
-                    yield checkFreshness(verify(inner, true));
+                    yield checkFreshness(verify(inner, true), route);
                 }
             };
         } catch (MleException e) {
@@ -212,7 +312,8 @@ final class JosePayloadProtector implements PayloadProtector {
         }
         JWK key = keys.decryptionKey(header);
         try {
-            jwe.decrypt(decrypter(key, header.getAlgorithm()));
+            jwe.decrypt(crypto.get("decrypt", header.getAlgorithm().getName(), key,
+                    k -> decrypter(k, header.getAlgorithm())));
         } catch (JOSEException e) {
             throw new MleException(Reason.DECRYPTION_FAILED, "JWE decryption failed: " + e.getMessage(), e);
         }
@@ -233,7 +334,7 @@ final class JosePayloadProtector implements PayloadProtector {
         JWK key = keys.verificationKey(header);
         boolean valid;
         try {
-            valid = jws.verify(verifier(key));
+            valid = jws.verify(crypto.get("verify", "", key, JosePayloadProtector::verifier));
         } catch (JOSEException e) {
             throw new MleException(Reason.SIGNATURE_INVALID, "JWS verification failed: " + e.getMessage(), e);
         }
@@ -246,30 +347,63 @@ final class JosePayloadProtector implements PayloadProtector {
 
     // ----------------------------------------------------------------- helpers
 
-    /** Checks iat against the age window and jti against the replay cache. Runs only after signature/decryption checks. */
-    private UnprotectedPayload checkFreshness(UnprotectedPayload result) {
-        if (maxAge == null) {
-            return result;
+    int cachedCryptoObjects() {
+        return crypto.size();
+    }
+
+    /**
+     * Checks iat against the age window and jti against the replay cache, with the route's overrides.
+     * Runs only after signature/decryption checks.
+     */
+    private UnprotectedPayload checkFreshness(UnprotectedPayload result, Route route) {
+        Duration age = maxAge;
+        boolean duplicates = detectDuplicates;
+        DuplicateMarking marking = duplicateMarking;
+        if (route != null) {
+            if (route.duplicateMarkingOverride() != null) {
+                marking = route.duplicateMarkingOverride();
+            }
+            if (route.maxMessageAgeOverride() != null) {
+                age = route.maxMessageAgeOverride().isZero() ? null : route.maxMessageAgeOverride();
+            }
+            if (route.detectDuplicatesOverride() != null) {
+                duplicates = route.detectDuplicatesOverride();
+            }
         }
-        Object iatValue = result.headers().get(ISSUED_AT);
-        if (!(iatValue instanceof Number iatNumber)) {
-            throw new MleException(Reason.EXPIRED, "Message has no '" + ISSUED_AT + "' timestamp");
-        }
-        Instant issuedAt = Instant.ofEpochSecond(iatNumber.longValue());
         Instant now = clock.instant();
-        if (issuedAt.isAfter(now.plus(skew))) {
-            throw new MleException(Reason.EXPIRED, "Message timestamp " + issuedAt + " is in the future");
+        Instant expiresAt = null;
+        if (age != null) {
+            Object iatValue = result.headers().get(ISSUED_AT);
+            if (!(iatValue instanceof Number iatNumber)) {
+                throw new MleException(Reason.EXPIRED, "Message has no '" + ISSUED_AT + "' timestamp");
+            }
+            Instant issuedAt = Instant.ofEpochSecond(iatNumber.longValue());
+            if (issuedAt.isAfter(now.plus(skew))) {
+                throw new MleException(Reason.EXPIRED, "Message timestamp " + issuedAt + " is in the future");
+            }
+            expiresAt = issuedAt.plus(age).plus(skew);
+            if (now.isAfter(expiresAt)) {
+                throw new MleException(Reason.EXPIRED, "Message from " + issuedAt + " is older than " + age);
+            }
         }
-        Instant expiresAt = issuedAt.plus(maxAge).plus(skew);
-        if (now.isAfter(expiresAt)) {
-            throw new MleException(Reason.EXPIRED, "Message from " + issuedAt + " is older than " + maxAge);
-        }
-        if (replayCache != null) {
+        if (duplicates) {
+            if (replayCache == null) {
+                throw new MleException(Reason.REPLAYED, "Route " + route + " asks for duplicate detection but no ReplayCache is configured");
+            }
             Object jti = result.headers().get(MESSAGE_ID);
             if (!(jti instanceof String id) || id.isBlank()) {
                 throw new MleException(Reason.REPLAYED, "Message has no '" + MESSAGE_ID + "' id");
             }
-            if (!replayCache.markIfFirstSeen(id, expiresAt)) {
+            // Without an age window, ids are kept for the retention period (default 7 days).
+            Instant keepUntil = expiresAt != null ? expiresAt : now.plus(duplicateRetention);
+            if (marking == DuplicateMarking.AFTER_PROCESSING) {
+                // Check only; the id is recorded by confirmProcessed once the listener succeeded.
+                if (replayCache.isSeen(id)) {
+                    throw new MleException(Reason.REPLAYED, "Message id " + id + " was already processed");
+                }
+                return result.withPendingMark(new PendingReplayMark(id, keepUntil));
+            }
+            if (!replayCache.markIfFirstSeen(id, keepUntil)) {
                 throw new MleException(Reason.REPLAYED, "Message id " + id + " was already received");
             }
         }
