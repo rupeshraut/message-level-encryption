@@ -80,6 +80,20 @@ public class MleProperties {
         /** Overrides mle.inbound-policy for this route. */
         private InboundPolicy inboundPolicy;
 
+        /**
+         * Overrides mle.replay.max-age for this route. Kafka and MQ messages can legitimately be read
+         * late (lag, offset resets, DLT reprocessing): use the topic retention, or 0 to turn the age check off.
+         */
+        private java.time.Duration maxMessageAge;
+
+        /** Overrides mle.replay.detect-duplicates for this route (shared store via mle.replay.store). */
+        private Boolean detectDuplicates;
+
+        public java.time.Duration getMaxMessageAge() { return maxMessageAge; }
+        public void setMaxMessageAge(java.time.Duration maxMessageAge) { this.maxMessageAge = maxMessageAge; }
+        public Boolean getDetectDuplicates() { return detectDuplicates; }
+        public void setDetectDuplicates(Boolean detectDuplicates) { this.detectDuplicates = detectDuplicates; }
+
         public Match getMatch() { return match; }
         public String getEncryptTo() { return encryptTo; }
         public void setEncryptTo(String encryptTo) { this.encryptTo = encryptTo; }
@@ -160,6 +174,51 @@ public class MleProperties {
          * cache for a single instance. Off by default: broker redelivery (Kafka/MQ) would be rejected.
          */
         private boolean detectDuplicates = false;
+
+        /**
+         * How long message ids are kept where no age window applies (a route with max-message-age 0).
+         * Should cover how late a message can legitimately arrive, e.g. the topic retention.
+         */
+        private java.time.Duration duplicateRetention = java.time.Duration.ofDays(7);
+
+        /**
+         * Where message ids are kept: in-memory (one instance only), jdbc (the app's DataSource) or
+         * redis (the app's StringRedisTemplate). A ReplayCache bean of the app wins over all three.
+         */
+        private Store store = Store.IN_MEMORY;
+
+        private final Jdbc jdbc = new Jdbc();
+
+        private final Redis redis = new Redis();
+
+        public java.time.Duration getDuplicateRetention() { return duplicateRetention; }
+        public void setDuplicateRetention(java.time.Duration duplicateRetention) { this.duplicateRetention = duplicateRetention; }
+        public Store getStore() { return store; }
+        public void setStore(Store store) { this.store = store; }
+        public Jdbc getJdbc() { return jdbc; }
+        public Redis getRedis() { return redis; }
+
+        public enum Store { IN_MEMORY, JDBC, REDIS }
+
+        public static class Jdbc {
+            /** Table with columns jti VARCHAR(128) PRIMARY KEY, expires_at BIGINT. */
+            private String table = "mle_replay";
+            /** Create the table at startup if it is missing. Prefer your migration tool in production. */
+            private boolean initializeSchema = false;
+
+            public String getTable() { return table; }
+            public void setTable(String table) { this.table = table; }
+            public boolean isInitializeSchema() { return initializeSchema; }
+            public void setInitializeSchema(boolean initializeSchema) { this.initializeSchema = initializeSchema; }
+        }
+
+        public static class Redis {
+            /** Prefix of the keys holding message ids. */
+            private String keyPrefix = "mle:jti:";
+
+            public String getKeyPrefix() { return keyPrefix; }
+            public void setKeyPrefix(String keyPrefix) { this.keyPrefix = keyPrefix; }
+        }
 
         public java.time.Duration getMaxAge() { return maxAge; }
         public void setMaxAge(java.time.Duration maxAge) { this.maxAge = maxAge; }

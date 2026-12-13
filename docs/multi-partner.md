@@ -16,7 +16,8 @@ partner has its own key pair, so the JWE and the sender checks must be specific 
   - `accept-from`: signing kid patterns accepted inbound on this destination. Without it, any partner in
     the registry could post to any topic. Others are rejected with reason `SENDER_NOT_ALLOWED`;
   - `enabled`: per-destination switch on top of `mle.enabled` (off sends in clear and accepts clear);
-  - `inbound-policy`: per-destination `required` / `optional`.
+  - `inbound-policy`: per-destination `required` / `optional`;
+  - `max-message-age`, `detect-duplicates`: per-destination replay protection (below).
 
 Destinations without a route use the defaults (`keys.encryption-key-id`, any registered sender), so a
 single-partner setup keeps working with no change. With several partners in the registry and no default
@@ -49,6 +50,9 @@ mle:
       accept-from: [ "cards-sig-*" ]
     - match: { kafka-topic: "audit.**" }
       enabled: false
+    - match: { kafka-topic: "orders.*" }          # read late on purpose: long window + shared jti check
+      max-message-age: 7d
+      detect-duplicates: true
   reply:
     derive-from-signer-kid: true                  # default
     keys:                                         # optional explicit mappings, checked first
@@ -106,6 +110,36 @@ configuration. A partner whose kids do not follow `<app>-sig|enc-<suffix>` needs
 A bodiless request (GET) with `X-MLE-Accept: jose` has no signer, so step 3 applies.
 
 Kafka and JMS replies go to a response topic or queue, which has its own route.
+
+## Message age and duplicates per route
+
+Every message carries a signed `iat` and `jti`. The global window (`mle.replay.max-age`, 5 minutes)
+suits REST, where calls arrive within seconds. Kafka and MQ messages are stored and can be read much
+later on purpose, so a 5-minute window rejects lagging consumers, offset resets and DLT reprocessing.
+Per route:
+
+| Route setting | Effect |
+| --- | --- |
+| `max-message-age: 7d` | accept messages up to 7 days old (match the topic retention) |
+| `max-message-age: 0` | no age check on this route |
+| `detect-duplicates: true` | reject a `jti` seen before, using `mle.replay.store` |
+| `detect-duplicates: false` | no duplicate check here, even if `mle.replay.detect-duplicates` is on |
+
+Ids are kept until the message's window ends, or for `mle.replay.duplicate-retention` (default 7 days)
+on routes without an age check. Stores (`mle.replay.store`):
+
+- `in-memory` (default): one instance only.
+- `jdbc`: `JdbcReplayCache` on the app's `DataSource`, table `mle_replay(jti VARCHAR(128) PRIMARY KEY,
+  expires_at BIGINT)`; `mle.replay.jdbc.initialize-schema=true` creates it (use your migration tool in
+  production). Expired rows are purged as it goes.
+- `redis`: `SetIfAbsentReplayCache` on the app's `StringRedisTemplate` (`SET NX` with expiry; needs
+  `spring-data-redis`). Without Spring, pass any client's set-if-absent call to `SetIfAbsentReplayCache`.
+- A `ReplayCache` bean of the app wins over all three.
+
+A store that is down fails the message (it is not accepted unchecked). On a broker, a message redelivered
+after a consumer crash carries the same `jti` and is rejected as `REPLAYED`: with Spring Kafka's
+`ErrorHandlingDeserializer` it lands on the DLT, so give the DLT route `detect-duplicates: false` and check
+whether the first attempt finished before reprocessing.
 
 ## Efficiency
 

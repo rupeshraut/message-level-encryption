@@ -9,6 +9,7 @@ dependencies {
 
     compileOnly(platform(libs.spring.boot.dependencies))
     compileOnly("org.springframework.boot:spring-boot-autoconfigure")
+    compileOnly("org.springframework.data:spring-data-redis") // only for mle.replay.store=redis
     annotationProcessor(platform(libs.spring.boot.dependencies))
     annotationProcessor("org.springframework.boot:spring-boot-configuration-processor")
     annotationProcessor("org.springframework.boot:spring-boot-autoconfigure-processor")
@@ -16,4 +17,6 @@ dependencies {
     testImplementation(platform(libs.spring.boot.dependencies))
     testImplementation("org.springframework.boot:spring-boot-autoconfigure")
     testImplementation("org.springframework.boot:spring-boot-test")
+    testImplementation("org.springframework.data:spring-data-redis")
+    testImplementation("com.h2database:h2")
 }

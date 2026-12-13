@@ -5,6 +5,8 @@ import com.nimbusds.jose.JWEAlgorithm;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.jwk.JWKSet;
 import io.mle.core.InMemoryReplayCache;
+import io.mle.core.JdbcReplayCache;
+import io.mle.core.SetIfAbsentReplayCache;
 import io.mle.core.MleSwitch;
 import io.mle.core.ReplayCache;
 import io.mle.core.PayloadProtector;
@@ -24,6 +26,7 @@ import java.text.ParseException;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -60,7 +63,9 @@ public class MleAutoConfiguration {
             Route route = route(spec.getMatch(), i++).encryptTo(spec.getEncryptTo())
                     .acceptFrom(spec.getAcceptFrom() == null ? java.util.List.of() : spec.getAcceptFrom())
                     .enabled(spec.isEnabled())
-                    .inboundPolicy(spec.getInboundPolicy());
+                    .inboundPolicy(spec.getInboundPolicy())
+                    .maxMessageAge(spec.getMaxMessageAge())
+                    .detectDuplicates(spec.getDetectDuplicates());
             b.route(route);
         }
         for (MleProperties.ReplyKey k : properties.getReply().getKeys()) {
@@ -92,8 +97,9 @@ public class MleAutoConfiguration {
     public PayloadProtector payloadProtector(MleProperties properties, KeyProvider keyProvider, MleSwitch mleSwitch,
                                              ObjectProvider<ReplayCache> replayCache, ObjectProvider<Routes> routes) {
         MleProperties.Replay replay = properties.getReplay();
+        Routes routeTable = routes.getIfAvailable(() -> routes(properties));
         PayloadProtector.Builder builder = PayloadProtector.builder()
-                .routes(routes.getIfAvailable(() -> routes(properties)))
+                .routes(routeTable)
                 .maxMessageAge(replay.getMaxAge())
                 .clockSkew(replay.getClockSkew())
                 .keyProvider(keyProvider)
@@ -101,8 +107,12 @@ public class MleAutoConfiguration {
                 .inboundPolicy(properties.getInboundPolicy())
                 .enabledWhen(mleSwitch)
                 .encryptionMethod(EncryptionMethod.parse(properties.getEncryptionMethod()));
-        if (replay.isDetectDuplicates()) {
-            builder.replayCache(replayCache.getIfAvailable(InMemoryReplayCache::new));
+        boolean routeWantsDuplicates = routeTable.routes().stream()
+                .anyMatch(r -> Boolean.TRUE.equals(r.detectDuplicatesOverride()));
+        if (replay.isDetectDuplicates() || routeWantsDuplicates) {
+            builder.replayCache(replayCache.getIfAvailable(InMemoryReplayCache::new))
+                    .detectDuplicates(replay.isDetectDuplicates())
+                    .duplicateRetention(replay.getDuplicateRetention());
         }
         if (hasText(properties.getJwsAlgorithm())) {
             builder.jwsAlgorithm(JWSAlgorithm.parse(properties.getJwsAlgorithm()));
@@ -111,6 +121,47 @@ public class MleAutoConfiguration {
             builder.jweAlgorithm(JWEAlgorithm.parse(properties.getJweAlgorithm()));
         }
         return builder.build();
+    }
+
+    /** Shared message id store on the app's DataSource (mle.replay.store=jdbc). */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnMissingBean(ReplayCache.class)
+    @ConditionalOnProperty(prefix = "mle.replay", name = "store", havingValue = "jdbc")
+    static class JdbcReplay {
+
+        @Bean
+        ReplayCache mleReplayCache(MleProperties properties, ObjectProvider<javax.sql.DataSource> dataSource) {
+            javax.sql.DataSource ds = dataSource.getIfAvailable();
+            if (ds == null) {
+                throw new IllegalStateException("mle.replay.store=jdbc needs a DataSource bean");
+            }
+            MleProperties.Replay.Jdbc jdbc = properties.getReplay().getJdbc();
+            JdbcReplayCache cache = new JdbcReplayCache(ds, jdbc.getTable(), java.time.Clock.systemUTC(), 1_000);
+            if (jdbc.isInitializeSchema()) {
+                cache.createTableIfMissing();
+            }
+            return cache;
+        }
+    }
+
+    /** Shared message id store on Redis (mle.replay.store=redis), through the app's StringRedisTemplate. */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "org.springframework.data.redis.core.StringRedisTemplate")
+    @ConditionalOnMissingBean(ReplayCache.class)
+    @ConditionalOnProperty(prefix = "mle.replay", name = "store", havingValue = "redis")
+    static class RedisReplay {
+
+        @Bean
+        ReplayCache mleReplayCache(MleProperties properties,
+                                   ObjectProvider<org.springframework.data.redis.core.StringRedisTemplate> redis) {
+            org.springframework.data.redis.core.StringRedisTemplate template = redis.getIfAvailable();
+            if (template == null) {
+                throw new IllegalStateException("mle.replay.store=redis needs a StringRedisTemplate bean");
+            }
+            return new SetIfAbsentReplayCache(
+                    (key, ttl) -> Boolean.TRUE.equals(template.opsForValue().setIfAbsent(key, "1", ttl)),
+                    properties.getReplay().getRedis().getKeyPrefix(), java.time.Clock.systemUTC());
+        }
     }
 
     @Configuration(proxyBeanMethods = false)

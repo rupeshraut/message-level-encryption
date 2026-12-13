@@ -35,7 +35,7 @@ Interceptor contract: check `isEnabled()` and pass through when false; on inboun
 | Inbound allow list | PS*, RS*, ES*, HS*; RSA-OAEP-256/384/512, ECDH-ES*, A*KW, A*GCMKW, dir; A*GCM, A*CBC-HS*. RSA1_5, RSA-OAEP (SHA-1) and `none` rejected |
 | Inbound mode | Must match the configured mode (no downgrade from sign+encrypt to sign-only) |
 | Custom headers | Go in the inner JWS header (signed and encrypted) |
-| Replay protection | Every message carries signed `iat` and `jti`. Inbound older than 5 min (+60 s skew), future-dated or without `iat` → `EXPIRED`. Duplicate `jti` → `REPLAYED`, only when a `ReplayCache` is set (off by default, since Kafka/MQ redelivery would trip it) |
+| Replay protection | Every message carries signed `iat` and `jti`. Inbound older than 5 min (+60 s skew), future-dated or without `iat` → `EXPIRED`. Duplicate `jti` → `REPLAYED`, only when a `ReplayCache` is set (in-memory, `JdbcReplayCache`, or `SetIfAbsentReplayCache` for Redis). Both checks can be overridden per route (`Route.maxMessageAge`, `Route.detectDuplicates`) |
 
 ## Keys
 

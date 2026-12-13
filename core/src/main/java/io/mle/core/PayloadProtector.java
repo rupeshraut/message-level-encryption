@@ -179,6 +179,8 @@ public interface PayloadProtector {
         Duration maxMessageAge = Duration.ofMinutes(5);
         Duration clockSkew = Duration.ofSeconds(60);
         ReplayCache replayCache;
+        Duration duplicateRetention = Duration.ofDays(7);
+        Boolean detectDuplicates;
         Clock clock = Clock.systemUTC();
         Routes routes = Routes.none();
 
@@ -271,10 +273,35 @@ public interface PayloadProtector {
         /**
          * Replay protection, part 2: rejects a {@code jti} seen before within the age window, with
          * reason {@code REPLAYED}. Off by default; use {@link InMemoryReplayCache} for one instance
-         * or a shared implementation for several. Requires {@link #maxMessageAge}.
+         * or a shared one ({@link JdbcReplayCache}, {@link SetIfAbsentReplayCache} for Redis) for
+         * several instances. Also used by routes that turn duplicate detection on
+         * ({@link io.mle.core.route.Route#detectDuplicates}). Ids are kept until the message's age
+         * window ends, or for {@link #duplicateRetention} where there is no age window.
          */
         public Builder replayCache(ReplayCache replayCache) {
             this.replayCache = replayCache;
+            return this;
+        }
+
+        /**
+         * Global duplicate check. Defaults to on when a {@link #replayCache} is set. Turn it off to use
+         * the cache only on routes that ask for it ({@link io.mle.core.route.Route#detectDuplicates}).
+         */
+        public Builder detectDuplicates(boolean detect) {
+            this.detectDuplicates = detect;
+            return this;
+        }
+
+        /**
+         * How long message ids are remembered where no age window applies (age check off globally or on
+         * a route). Should cover how late a message can legitimately arrive, e.g. the topic retention.
+         * Defaults to 7 days.
+         */
+        public Builder duplicateRetention(Duration retention) {
+            if (retention == null || retention.isNegative() || retention.isZero()) {
+                throw new IllegalArgumentException("duplicateRetention must be positive");
+            }
+            this.duplicateRetention = retention;
             return this;
         }
 
@@ -294,8 +321,15 @@ public interface PayloadProtector {
         }
 
         public PayloadProtector build() {
-            if (replayCache != null && (maxMessageAge == null || maxMessageAge.isZero())) {
-                throw new IllegalStateException("replayCache needs a maxMessageAge to bound how long ids are kept");
+            if (replayCache == null && Boolean.TRUE.equals(detectDuplicates)) {
+                throw new IllegalStateException("detectDuplicates needs a replayCache");
+            }
+            if (replayCache == null) {
+                for (io.mle.core.route.Route r : routes.routes()) {
+                    if (Boolean.TRUE.equals(r.detectDuplicatesOverride())) {
+                        throw new IllegalStateException(r + " turns duplicate detection on, but no replayCache is set");
+                    }
+                }
             }
             Objects.requireNonNull(keyProvider, "keyProvider is required");
             return new JosePayloadProtector(this);

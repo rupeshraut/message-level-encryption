@@ -77,6 +77,8 @@ final class JosePayloadProtector implements PayloadProtector {
     private final Duration maxAge;
     private final Duration skew;
     private final ReplayCache replayCache;
+    private final Duration duplicateRetention;
+    private final boolean detectDuplicates;
     private final Clock clock;
     private final Routes routes;
     private final CryptoCache crypto = new CryptoCache();
@@ -95,6 +97,8 @@ final class JosePayloadProtector implements PayloadProtector {
         this.maxAge = b.maxMessageAge == null || b.maxMessageAge.isZero() ? null : b.maxMessageAge;
         this.skew = b.clockSkew;
         this.replayCache = b.replayCache;
+        this.duplicateRetention = b.duplicateRetention;
+        this.detectDuplicates = b.detectDuplicates != null ? b.detectDuplicates : b.replayCache != null;
         this.clock = b.clock;
         this.routes = b.routes;
     }
@@ -142,8 +146,8 @@ final class JosePayloadProtector implements PayloadProtector {
 
     @Override
     public UnprotectedPayload unprotectWithHeaders(Destination destination, String jose) {
-        UnprotectedPayload result = unprotectWithHeaders(jose);
         Optional<Route> route = routes.resolve(destination);
+        UnprotectedPayload result = unprotect(jose, route.orElse(null));
         if (route.isPresent() && !route.get().accepts(result.signerKeyId())) {
             throw new MleException(Reason.SENDER_NOT_ALLOWED, "Signer '" + result.signerKeyId()
                     + "' is not allowed on " + destination + " (accepts " + route.get().acceptFromPatterns() + ")");
@@ -241,6 +245,10 @@ final class JosePayloadProtector implements PayloadProtector {
 
     @Override
     public UnprotectedPayload unprotectWithHeaders(String jose) {
+        return unprotect(jose, null);
+    }
+
+    private UnprotectedPayload unprotect(String jose, Route route) {
         if (jose == null || jose.isBlank()) {
             throw new MleException(Reason.MALFORMED, "Empty JOSE input");
         }
@@ -250,13 +258,13 @@ final class JosePayloadProtector implements PayloadProtector {
             return switch (mode) {
                 case SIGN_ONLY -> {
                     expectParts(dots, 2, "JWS");
-                    yield checkFreshness(verify(compact, false));
+                    yield checkFreshness(verify(compact, false), route);
                 }
                 case ENCRYPT_ONLY -> {
                     expectParts(dots, 4, "JWE");
                     JWEObject jwe = decrypt(compact);
                     yield checkFreshness(new UnprotectedPayload(jwe.getPayload().toBytes(),
-                            jwe.getHeader().getCustomParams(), null, false, true));
+                            jwe.getHeader().getCustomParams(), null, false, true), route);
                 }
                 case SIGN_THEN_ENCRYPT -> {
                     expectParts(dots, 4, "JWE");
@@ -265,7 +273,7 @@ final class JosePayloadProtector implements PayloadProtector {
                     if (countDots(inner) != 2) {
                         throw new MleException(Reason.MALFORMED, "Decrypted content is not a signed JWS");
                     }
-                    yield checkFreshness(verify(inner, true));
+                    yield checkFreshness(verify(inner, true), route);
                 }
             };
         } catch (MleException e) {
@@ -330,30 +338,48 @@ final class JosePayloadProtector implements PayloadProtector {
         return crypto.size();
     }
 
-    /** Checks iat against the age window and jti against the replay cache. Runs only after signature/decryption checks. */
-    private UnprotectedPayload checkFreshness(UnprotectedPayload result) {
-        if (maxAge == null) {
-            return result;
+    /**
+     * Checks iat against the age window and jti against the replay cache, with the route's overrides.
+     * Runs only after signature/decryption checks.
+     */
+    private UnprotectedPayload checkFreshness(UnprotectedPayload result, Route route) {
+        Duration age = maxAge;
+        boolean duplicates = detectDuplicates;
+        if (route != null) {
+            if (route.maxMessageAgeOverride() != null) {
+                age = route.maxMessageAgeOverride().isZero() ? null : route.maxMessageAgeOverride();
+            }
+            if (route.detectDuplicatesOverride() != null) {
+                duplicates = route.detectDuplicatesOverride();
+            }
         }
-        Object iatValue = result.headers().get(ISSUED_AT);
-        if (!(iatValue instanceof Number iatNumber)) {
-            throw new MleException(Reason.EXPIRED, "Message has no '" + ISSUED_AT + "' timestamp");
-        }
-        Instant issuedAt = Instant.ofEpochSecond(iatNumber.longValue());
         Instant now = clock.instant();
-        if (issuedAt.isAfter(now.plus(skew))) {
-            throw new MleException(Reason.EXPIRED, "Message timestamp " + issuedAt + " is in the future");
+        Instant expiresAt = null;
+        if (age != null) {
+            Object iatValue = result.headers().get(ISSUED_AT);
+            if (!(iatValue instanceof Number iatNumber)) {
+                throw new MleException(Reason.EXPIRED, "Message has no '" + ISSUED_AT + "' timestamp");
+            }
+            Instant issuedAt = Instant.ofEpochSecond(iatNumber.longValue());
+            if (issuedAt.isAfter(now.plus(skew))) {
+                throw new MleException(Reason.EXPIRED, "Message timestamp " + issuedAt + " is in the future");
+            }
+            expiresAt = issuedAt.plus(age).plus(skew);
+            if (now.isAfter(expiresAt)) {
+                throw new MleException(Reason.EXPIRED, "Message from " + issuedAt + " is older than " + age);
+            }
         }
-        Instant expiresAt = issuedAt.plus(maxAge).plus(skew);
-        if (now.isAfter(expiresAt)) {
-            throw new MleException(Reason.EXPIRED, "Message from " + issuedAt + " is older than " + maxAge);
-        }
-        if (replayCache != null) {
+        if (duplicates) {
+            if (replayCache == null) {
+                throw new MleException(Reason.REPLAYED, "Route " + route + " asks for duplicate detection but no ReplayCache is configured");
+            }
             Object jti = result.headers().get(MESSAGE_ID);
             if (!(jti instanceof String id) || id.isBlank()) {
                 throw new MleException(Reason.REPLAYED, "Message has no '" + MESSAGE_ID + "' id");
             }
-            if (!replayCache.markIfFirstSeen(id, expiresAt)) {
+            // Without an age window, ids are kept for the retention period (default 7 days).
+            Instant keepUntil = expiresAt != null ? expiresAt : now.plus(duplicateRetention);
+            if (!replayCache.markIfFirstSeen(id, keepUntil)) {
                 throw new MleException(Reason.REPLAYED, "Message id " + id + " was already received");
             }
         }

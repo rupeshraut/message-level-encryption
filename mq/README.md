@@ -67,8 +67,26 @@ Solace needs a Docker host that allows a 1M open-files limit; skip it with `-Dml
 ## Message age (replay protection)
 
 Core signs `iat` and `jti` into every message and, by default, rejects messages older than 5 minutes
-(plus 60 s clock skew) with `MleException` reason `EXPIRED`. Messaging is asynchronous: consumer lag,
-a stopped consumer or messages parked on a queue can easily exceed that. For Kafka and MQ consumers,
-raise the limit to the longest backlog you accept (`mle.replay.max-age`, or
-`PayloadProtector.Builder.maxMessageAge(Duration)`; `null`/0 turns the check off). Keep duplicate
-detection (`ReplayCache`) off for these transports, because broker redelivery would trip it.
+(plus 60 s clock skew) with `MleException` reason `EXPIRED`. That fits REST, but Kafka and MQ messages
+are read late on purpose: consumer lag, offset resets, a new consumer group, DLT reprocessing. Give
+those destinations their own window per route, as long as the topic retention, or 0 to turn the age
+check off, and catch duplicates with the `jti` check on a shared store instead:
+
+```yaml
+mle:
+  replay:
+    max-age: 5m                 # REST and anything without a route
+    store: redis                # or jdbc; shared across pods
+  routes:
+    - match: { jms-queue: "ORDERS.BACKOUT" }   # before the wider pattern: first match wins
+      max-message-age: 0
+      detect-duplicates: false
+    - match: { jms-queue: "ORDERS.*" }
+      max-message-age: 7d
+      detect-duplicates: true
+```
+
+Trade-off of `detect-duplicates` on a broker: a message redelivered after a consumer crash (deserialized,
+not yet committed or acknowledged) carries the same `jti` and is rejected as `REPLAYED`. The
+listener's exception makes the provider redeliver it and then move it to the backout or dead-message queue; check whether the first attempt
+finished before reprocessing it. See [docs/multi-partner.md](../docs/multi-partner.md#message-age-and-duplicates-per-route).
