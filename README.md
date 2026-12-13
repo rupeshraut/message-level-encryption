@@ -16,6 +16,8 @@ JMS queue or URL with its own partner key and sender allow-list ([docs/multi-par
 
 Build: `./gradlew build` (JDK 17 or newer).
 
+Benchmarks (JMH, opt-in, not part of the normal build): `./gradlew -Pbenchmarks :benchmarks:jmh`. See [benchmarks](benchmarks/README.md).
+
 ## Documentation
 
 - [core](core/README.md): `PayloadProtector`, key providers, Vault, replay protection
