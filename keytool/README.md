@@ -43,6 +43,7 @@ mle-keytool complete --app $APP --suffix $SUFFIX          # add --p12 --password
 # 4. Store in Vault (own keys) and send the public JWKS to partners
 vault kv patch secret/mle/$APP own-jwks=@$APP-own.jwks.json
 #    partners: mle-keytool import --use sig|enc --cert <partner-cert>.pem --public-jwks partner.jwks.json
+#    (bare public key, no cert: --public-key <partner-key>.pem --kid <partner-kid> instead of --cert)
 vault kv patch secret/mle/$APP peer-jwks=@partner.jwks.json
 
 # 5. Remove local private material
@@ -65,4 +66,23 @@ partners). JWKs carry the certificate chain in `x5c`, so partners can check the 
 
 - `import`: add one existing key (PEM cert + key, or PKCS12, e.g. Venafi-generated) or a partner's
   certificate to JWKS files. Replaces a key with the same kid.
+
+## Partner sends a bare public key
+
+Some partners send a plain `-----BEGIN PUBLIC KEY-----` PEM instead of a certificate or JWKS. Import it
+into the peer JWKS with the kid the partner puts in their JOSE headers (`--kid` is required, there is no
+CN to read):
+
+```bash
+mle-keytool import --use sig --public-key acme-sig.pem --kid acme-sig-2026q4 --public-jwks peer.jwks.json
+mle-keytool import --use enc --public-key acme-enc.pem --kid acme-enc-2026q4 --public-jwks peer.jwks.json
+```
+
+- Accepts RSA (2048 bits or more) and EC P-256, as `BEGIN PUBLIC KEY` or `BEGIN RSA PUBLIC KEY`.
+  `alg` is set as for your own keys (PS256 / RSA-OAEP-256, or ES256 / ECDH-ES+A256KW).
+- The JWK has no `x5c` and no expiry. No CA vouches that the key is the partner's, so the tool prints a
+  warning and the key's SHA-256 JWK thumbprint (RFC 7638). Read it back to the partner over a second
+  channel (call, signed email) before you put the file in Vault. The partner can compute theirs with
+  any JOSE library, or by importing the same PEM with this tool.
+- Rotation and expiry are on you: agree a new kid with the partner when they change keys.
 - `generate --self-signed`: one-step self-signed keys for local development and unit tests only.

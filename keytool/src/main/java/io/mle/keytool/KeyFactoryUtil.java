@@ -4,6 +4,7 @@ import com.nimbusds.jose.Algorithm;
 import com.nimbusds.jose.JOSEException;
 import com.nimbusds.jose.JWEAlgorithm;
 import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.ECKey;
 import com.nimbusds.jose.jwk.JWK;
 import com.nimbusds.jose.jwk.KeyUse;
@@ -15,12 +16,15 @@ import java.math.BigInteger;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.PrivateKey;
+import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.security.interfaces.ECPrivateKey;
+import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.RSAPrivateKey;
+import java.security.interfaces.RSAPublicKey;
 import java.security.spec.ECGenParameterSpec;
 import java.time.Duration;
 import java.time.Instant;
@@ -45,6 +49,7 @@ import org.bouncycastle.openssl.PEMParser;
 import org.bouncycastle.openssl.jcajce.JcaPEMKeyConverter;
 import org.bouncycastle.openssl.jcajce.JcaPEMWriter;
 import org.bouncycastle.asn1.pkcs.PrivateKeyInfo;
+import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo;
 import org.bouncycastle.operator.OperatorCreationException;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 
@@ -127,6 +132,51 @@ final class KeyFactoryUtil {
             throw new IllegalArgumentException("Unsupported key type " + fromCert.getKeyType());
         } catch (JOSEException e) {
             throw new IllegalArgumentException("Cannot read certificate key: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Builds a public JWK (kid, use, alg, no x5c) from a bare public key. Accepts RSA of at least 2048 bits
+     * and EC P-256 only, the key types the library's default algorithms use.
+     */
+    static JWK toJwk(PublicKey publicKey, String kid, KeyUse use) {
+        if (publicKey instanceof RSAPublicKey rsa) {
+            int bits = rsa.getModulus().bitLength();
+            if (bits < 2048) {
+                throw new IllegalArgumentException("RSA key is " + bits + " bits; at least 2048 are required");
+            }
+            RSAKey key = new RSAKey.Builder(rsa).keyID(kid).keyUse(use).build();
+            return new RSAKey.Builder(key).algorithm(defaultAlg(key, use)).build();
+        }
+        if (publicKey instanceof ECPublicKey ec) {
+            Curve curve = Curve.forECParameterSpec(ec.getParams());
+            if (!Curve.P_256.equals(curve)) {
+                throw new IllegalArgumentException("EC key is on curve " + (curve == null ? "unknown" : curve.getName())
+                        + "; only P-256 is supported");
+            }
+            ECKey key = new ECKey.Builder(Curve.P_256, ec).keyID(kid).keyUse(use).build();
+            return new ECKey.Builder(key).algorithm(defaultAlg(key, use)).build();
+        }
+        throw new IllegalArgumentException("Unsupported public key type " + publicKey.getAlgorithm()
+                + "; only RSA and EC P-256 are supported");
+    }
+
+    /** Reads a PEM public key: SubjectPublicKeyInfo ("PUBLIC KEY") or PKCS#1 ("RSA PUBLIC KEY"). */
+    static PublicKey readPublicKey(String pem) {
+        try (PEMParser parser = new PEMParser(new StringReader(pem))) {
+            Object o = parser.readObject();
+            if (o instanceof SubjectPublicKeyInfo info) {
+                return new JcaPEMKeyConverter().getPublicKey(info);
+            }
+            if (o == null) {
+                throw new IllegalArgumentException("No PEM public key found (expected -----BEGIN PUBLIC KEY-----)");
+            }
+            throw new IllegalArgumentException("Expected a PEM public key but found " + o.getClass().getSimpleName()
+                    + (o instanceof PEMKeyPair || o instanceof PrivateKeyInfo
+                            ? "; this is a PRIVATE key, ask the partner for the public key only" : "")
+                    + (o instanceof org.bouncycastle.cert.X509CertificateHolder ? "; use --cert for certificates" : ""));
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Cannot read PEM public key: " + e.getMessage(), e);
         }
     }
 
