@@ -319,9 +319,19 @@ public class MleProperties {
 
         private final Vault vault = new Vault();
 
+        private final Hsm hsm = new Hsm();
+
         /** Keys from HashiCorp Vault's KV secrets engine. Used when mle.keys.vault.address is set. */
         public Vault getVault() {
             return vault;
+        }
+
+        /**
+         * Own private keys in a hardware security module (PKCS#11). Used when mle.keys.hsm.enabled is
+         * true; partner keys then come from peer-jwks, trust-store or Vault (peer-secret-path).
+         */
+        public Hsm getHsm() {
+            return hsm;
         }
 
         public Resource getOwnJwks() {
@@ -365,6 +375,66 @@ public class MleProperties {
         public Store getTrustStore() {
             return trustStore;
         }
+    }
+
+    public static class Hsm {
+
+        /** Load the own signing and decryption keys from the HSM. */
+        private boolean enabled;
+
+        /**
+         * SunPKCS11 configuration: a file path, or the configuration inline starting with "--".
+         * Alternative to library and slot.
+         */
+        private String config;
+
+        /** Path of the vendor's PKCS#11 library, e.g. /opt/safenet/lunaclient/lib/libCryptoki2_64.so. */
+        private String library;
+
+        /** PKCS#11 slot id. Leave unset to use slot-list-index. */
+        private Long slot;
+
+        /** Index in the list of slots with a token, used when slot is unset. */
+        private int slotListIndex = 0;
+
+        /**
+         * Name of an installed vendor JCA provider (e.g. LunaProvider) to use instead of SunPKCS11.
+         * Set key-store-type to match.
+         */
+        private String provider;
+
+        /** Key store type of the provider. */
+        private String keyStoreType = "PKCS11";
+
+        /** User PIN of the token. Inject it from the environment or a secret store, never commit it. */
+        private String pin;
+
+        /** Only load these key aliases (kids); startup fails if one is missing. Default: all key entries. */
+        private java.util.List<String> keyIds = new java.util.ArrayList<>();
+
+        /** How RSA-OAEP is decrypted: auto, native (provider's OAEP only) or raw-rsa (HSM raw RSA, padding in software). */
+        private io.mle.core.key.hsm.HsmKeyProvider.OaepMode oaepMode = io.mle.core.key.hsm.HsmKeyProvider.OaepMode.AUTO;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public String getConfig() { return config; }
+        public void setConfig(String config) { this.config = config; }
+        public String getLibrary() { return library; }
+        public void setLibrary(String library) { this.library = library; }
+        public Long getSlot() { return slot; }
+        public void setSlot(Long slot) { this.slot = slot; }
+        public int getSlotListIndex() { return slotListIndex; }
+        public void setSlotListIndex(int slotListIndex) { this.slotListIndex = slotListIndex; }
+        public String getProvider() { return provider; }
+        public void setProvider(String provider) { this.provider = provider; }
+        public String getKeyStoreType() { return keyStoreType; }
+        public void setKeyStoreType(String keyStoreType) { this.keyStoreType = keyStoreType; }
+        public String getPin() { return pin; }
+        public void setPin(String pin) { this.pin = pin; }
+        public java.util.List<String> getKeyIds() { return keyIds; }
+        public void setKeyIds(java.util.List<String> keyIds) { this.keyIds = keyIds; }
+        public io.mle.core.key.hsm.HsmKeyProvider.OaepMode getOaepMode() { return oaepMode; }
+        public void setOaepMode(io.mle.core.key.hsm.HsmKeyProvider.OaepMode oaepMode) { this.oaepMode = oaepMode; }
     }
 
     public static class Vault {

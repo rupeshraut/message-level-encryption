@@ -19,4 +19,10 @@ dependencies {
     testImplementation("org.springframework.boot:spring-boot-test")
     testImplementation("org.springframework.data:spring-data-redis")
     testImplementation("com.h2database:h2")
+    testImplementation(testFixtures(project(":core")))
+}
+
+// HSM auto-configuration test runs against SoftHSM2 when installed, see core/build.gradle.kts.
+tasks.test {
+    environment("SOFTHSM2_CONF", layout.buildDirectory.file("softhsm/softhsm2.conf").get().asFile.absolutePath)
 }

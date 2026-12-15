@@ -33,6 +33,7 @@ import com.nimbusds.jose.jwk.OctetSequenceKey;
 import com.nimbusds.jose.jwk.RSAKey;
 import io.mle.core.MleException.Reason;
 import io.mle.core.key.KeyProvider;
+import io.mle.core.key.PrivateKeyCrypto;
 import io.mle.core.route.Destination;
 import io.mle.core.route.Route;
 import io.mle.core.route.Routes;
@@ -229,7 +230,7 @@ final class JosePayloadProtector implements PayloadProtector {
                 .build();
         JWSObject jws = new JWSObject(header, new Payload(payload));
         try {
-            jws.sign(crypto.get("sign", alg.getName(), key, JosePayloadProtector::signer));
+            jws.sign(crypto.get("sign", alg.getName(), key, this::signer));
         } catch (JOSEException e) {
             throw new MleException(Reason.PROTECTION_FAILED, "Signing with " + alg + " failed: " + e.getMessage(), e);
         }
@@ -313,7 +314,7 @@ final class JosePayloadProtector implements PayloadProtector {
         JWK key = keys.decryptionKey(header);
         try {
             jwe.decrypt(crypto.get("decrypt", header.getAlgorithm().getName(), key,
-                    k -> decrypter(k, header.getAlgorithm())));
+                    k -> ownDecrypter(k, header.getAlgorithm())));
         } catch (JOSEException e) {
             throw new MleException(Reason.DECRYPTION_FAILED, "JWE decryption failed: " + e.getMessage(), e);
         }
@@ -437,7 +438,29 @@ final class JosePayloadProtector implements PayloadProtector {
         }
     }
 
-    private static JWSSigner signer(JWK key) throws JOSEException {
+    private JWSSigner signer(JWK key) throws JOSEException {
+        PrivateKeyCrypto custom = keys.privateKeyCrypto();
+        if (custom != null) {
+            JWSSigner signer = custom.signer(key);
+            if (signer != null) {
+                return signer;
+            }
+        }
+        return defaultSigner(key);
+    }
+
+    private JWEDecrypter ownDecrypter(JWK key, JWEAlgorithm alg) throws JOSEException {
+        PrivateKeyCrypto custom = keys.privateKeyCrypto();
+        if (custom != null) {
+            JWEDecrypter decrypter = custom.decrypter(key, alg);
+            if (decrypter != null) {
+                return decrypter;
+            }
+        }
+        return decrypter(key, alg);
+    }
+
+    private static JWSSigner defaultSigner(JWK key) throws JOSEException {
         if (key instanceof RSAKey rsa) {
             return new RSASSASigner(rsa);
         }

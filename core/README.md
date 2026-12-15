@@ -49,6 +49,9 @@ Interceptor contract: check `isEnabled()` and pass through when false; on inboun
   with a token or AppRole login, caches for 5 minutes, keeps the last good keys if Vault is down.
   Default layout: secret `secret/<path>` with fields `own-jwks` (private JWKS) and `peer-jwks`
   (partner's public JWKS); the peer keys can be in a separate secret. Uses only the JDK HttpClient.
+- `HsmKeyProvider` (package `io.mle.core.key.hsm`): own private keys stay in a hardware security
+  module, reached through PKCS#11 (Java's SunPKCS11) or the HSM vendor's JCA provider. Partner
+  keys still come from JWKS, a trust store or Vault. See [docs/hsm.md](../docs/hsm.md).
 - `KeyProviders.generateTestParties()` (alice/bob with crossed keys) and `generateForTesting()`
   (loopback). Tests only.
 

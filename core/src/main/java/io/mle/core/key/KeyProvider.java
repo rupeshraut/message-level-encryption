@@ -44,4 +44,12 @@ public interface KeyProvider {
 
     /** Own private key that decrypts an inbound payload, usually chosen by {@code header.getKeyID()}. */
     JWK decryptionKey(JWEHeader header);
+
+    /**
+     * How to use own private keys that cannot leave their device, such as HSM keys. {@code null}
+     * (the default) means the keys are ordinary in-memory keys and Nimbus uses them directly.
+     */
+    default PrivateKeyCrypto privateKeyCrypto() {
+        return null;
+    }
 }
