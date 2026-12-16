@@ -19,7 +19,7 @@ class DeferredMarkingTest {
     final Destination orders = Destination.kafkaTopic("orders.events");
     final Destination rest = Destination.httpPath("/api");
     final PayloadProtector bob = PayloadProtector.builder().keyProvider(parties.bob())
-            .replayCache(new InMemoryReplayCache())
+            .replayCache(new InMemoryReplayCache()).bindDestination(false) // same message on several destinations
             .routes(Routes.builder().route(Route.kafkaTopic("orders.*").maxMessageAge(Duration.ofDays(7))
                     .duplicateMarking(DuplicateMarking.AFTER_PROCESSING)).build())
             .build();

@@ -20,6 +20,41 @@ public final class MleRestSettings {
     public static final String ACCEPT_VALUE = "jose";
     public static final String JSON_MEDIA_TYPE = "application/json";
 
+    /**
+     * Request header with a random id the client picks per call. The server signs it into the protected
+     * response as {@value #IN_REPLY_TO}, so the client can tell its own answer from a replayed one.
+     */
+    public static final String REQUEST_ID_HEADER = "X-MLE-Request-Id";
+
+    /** Signed response header carrying the request id the response answers. */
+    public static final String IN_REPLY_TO = "irt";
+
+    private static final java.util.regex.Pattern REQUEST_ID = java.util.regex.Pattern.compile("[A-Za-z0-9_-]{1,64}");
+
+    /** A fresh request id for {@link #REQUEST_ID_HEADER}. */
+    public static String newRequestId() {
+        return java.util.UUID.randomUUID().toString();
+    }
+
+    /** The request id if it is well formed, otherwise {@code null}. */
+    public static String validRequestId(String value) {
+        return value != null && REQUEST_ID.matcher(value).matches() ? value : null;
+    }
+
+    /**
+     * Checks that a protected response answers {@code requestId}. A missing {@value #IN_REPLY_TO} is accepted
+     * only when the protector does not require binding (partners on older versions).
+     */
+    public static void checkInReplyTo(io.mle.core.PayloadProtector protector, io.mle.core.UnprotectedPayload response,
+                                      String requestId) {
+        Object irt = response.headers().get(IN_REPLY_TO);
+        if (irt == null ? protector.requiresBinding() : !irt.equals(requestId)) {
+            throw new io.mle.core.MleException(io.mle.core.MleException.Reason.MISDIRECTED,
+                    irt == null ? "Protected response does not say which request it answers"
+                            : "Protected response answers another request (replayed or swapped)");
+        }
+    }
+
     private final BooleanSupplier enabled;
     private final boolean encryptResponses;
     private final List<String> excludedPaths;

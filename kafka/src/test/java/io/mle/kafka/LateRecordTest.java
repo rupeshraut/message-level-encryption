@@ -24,6 +24,7 @@ class LateRecordTest {
     final PayloadProtector producerSide = PayloadProtector.builder().keyProvider(parties.alice())
             .clock(Clock.fixed(Instant.now().minus(Duration.ofHours(1)), ZoneOffset.UTC)).build();
     final PayloadProtector consumerSide = PayloadProtector.builder().keyProvider(parties.bob())
+            .bindDestination(false) // one record is read from several topics here
             .replayCache(new InMemoryReplayCache()).detectDuplicates(false)
             .routes(Routes.builder()
                     .route(Route.kafkaTopic("orders.*.DLT").maxMessageAge(Duration.ZERO).detectDuplicates(false))

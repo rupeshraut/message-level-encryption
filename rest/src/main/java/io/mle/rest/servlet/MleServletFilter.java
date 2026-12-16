@@ -108,7 +108,10 @@ public class MleServletFilter implements Filter {
             response.setContentLength(0);
             return;
         }
-        byte[] envelope = settings.envelope().wrap(protector.protectReply(destination, inbound, body));
+        String requestId = MleRestSettings.validRequestId(request.getHeader(MleRestSettings.REQUEST_ID_HEADER));
+        java.util.Map<String, Object> replyHeaders = requestId == null ? java.util.Map.of()
+                : java.util.Map.of(MleRestSettings.IN_REPLY_TO, requestId);
+        byte[] envelope = settings.envelope().wrap(protector.protectReply(destination, inbound, body, replyHeaders));
         response.setContentType(MleRestSettings.JSON_MEDIA_TYPE);
         response.setContentLength(envelope.length);
         response.getOutputStream().write(envelope);

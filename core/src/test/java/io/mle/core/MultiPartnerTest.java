@@ -69,17 +69,19 @@ class MultiPartnerTest {
 
     @Test
     void inboundAllowListPerTopic() {
-        String fromPayments = payments.protect(MESSAGE);
-        String fromLedger = ledger.protect(MESSAGE);
+        String fromPayments = payments.protect(PAY_RES, MESSAGE);
+        String fromLedger = ledger.protect(LEDGER_RES, MESSAGE);
+        String ledgerOnPayments = ledger.protect(PAY_RES, MESSAGE);
 
         UnprotectedPayload ok = hub.unprotectWithHeaders(PAY_RES, fromPayments);
         assertThat(ok.signerKeyId()).isEqualTo("payments-sig-t1");
         assertThat(hub.unprotectWithHeaders(LEDGER_RES, fromLedger).payload()).isEqualTo(MESSAGE);
 
-        assertThatThrownBy(() -> hub.unprotectWithHeaders(PAY_RES, fromLedger))
+        assertThatThrownBy(() -> hub.unprotectWithHeaders(PAY_RES, ledgerOnPayments))
                 .isInstanceOf(MleException.class).extracting("reason").isEqualTo(Reason.SENDER_NOT_ALLOWED);
         // topics without a route accept any partner in the registry
-        assertThat(hub.unprotectWithHeaders(Destination.kafkaTopic("misc"), fromLedger).payload()).isEqualTo(MESSAGE);
+        assertThat(hub.unprotectWithHeaders(Destination.kafkaTopic("misc"), ledger.protect(Destination.kafkaTopic("misc"), MESSAGE))
+                .payload()).isEqualTo(MESSAGE);
     }
 
     @Test

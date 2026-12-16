@@ -63,6 +63,15 @@ final class JosePayloadProtector implements PayloadProtector {
     /** Header carrying a random per-message id (replay protection). */
     static final String MESSAGE_ID = "jti";
 
+    /**
+     * Signed header naming the intended recipient ("recipient JWK thumbprint"): the RFC 7638 SHA-256 thumbprint of the key the
+     * message is encrypted to. Stops a recipient from re-encrypting a signed message to someone else.
+     */
+    static final String AUDIENCE = "rjkt";
+
+    /** Signed header naming the Kafka topic or JMS queue/topic the message was sent to ({@code kind:name}). */
+    static final String DESTINATION = "dst";
+
     private final KeyProvider keys;
     private final ProtectionMode mode;
     private final BooleanSupplier enabled;
@@ -81,6 +90,8 @@ final class JosePayloadProtector implements PayloadProtector {
     private final DuplicateMarking duplicateMarking;
     private final Clock clock;
     private final Routes routes;
+    private final boolean requireBinding;
+    private final boolean bindDestination;
     private final CryptoCache crypto = new CryptoCache();
 
     JosePayloadProtector(PayloadProtector.Builder b) {
@@ -102,6 +113,8 @@ final class JosePayloadProtector implements PayloadProtector {
         this.duplicateMarking = b.duplicateMarking;
         this.clock = b.clock;
         this.routes = b.routes;
+        this.requireBinding = b.requireBinding;
+        this.bindDestination = b.bindDestination;
     }
 
     @Override
@@ -112,6 +125,11 @@ final class JosePayloadProtector implements PayloadProtector {
     @Override
     public InboundPolicy inboundPolicy() {
         return inboundPolicy;
+    }
+
+    @Override
+    public boolean requiresBinding() {
+        return requireBinding;
     }
 
     @Override
@@ -141,7 +159,7 @@ final class JosePayloadProtector implements PayloadProtector {
 
     @Override
     public String protect(Destination destination, byte[] payload, Map<String, Object> headers) {
-        return protectFor(routes.resolve(destination).map(Route::encryptToKeyId).orElse(null), payload, headers);
+        return protect(routes.resolve(destination).map(Route::encryptToKeyId).orElse(null), destination, payload, headers);
     }
 
     @Override
@@ -193,23 +211,52 @@ final class JosePayloadProtector implements PayloadProtector {
 
     @Override
     public String protect(byte[] payload, Map<String, Object> headers) {
-        return protectFor(null, payload, headers);
+        return protect(null, null, payload, headers);
     }
 
     @Override
     public String protectFor(String recipientKeyId, byte[] payload, Map<String, Object> headers) {
+        return protect(recipientKeyId, null, payload, headers);
+    }
+
+    private String protect(String recipientKeyId, Destination destination, byte[] payload, Map<String, Object> headers) {
         Objects.requireNonNull(payload, "payload");
         Objects.requireNonNull(headers, "headers");
         rejectRegisteredNames(headers);
-        Map<String, Object> withReplayFields = new LinkedHashMap<>(headers);
-        withReplayFields.put(ISSUED_AT, clock.instant().getEpochSecond());
-        withReplayFields.put(MESSAGE_ID, UUID.randomUUID().toString());
+        Map<String, Object> signed = new LinkedHashMap<>(headers);
+        signed.put(ISSUED_AT, clock.instant().getEpochSecond());
+        signed.put(MESSAGE_ID, UUID.randomUUID().toString());
+        String dst = brokerName(destination);
+        if (dst != null) {
+            signed.put(DESTINATION, dst);
+        }
+        if (mode == ProtectionMode.SIGN_ONLY) {
+            return sign(payload, signed);
+        }
+        JWK recipient = recipientKeyId == null ? keys.encryptionKey() : keys.encryptionKey(recipientKeyId);
+        signed.put(AUDIENCE, thumbprint(recipient));
         return switch (mode) {
-            case SIGN_ONLY -> sign(payload, withReplayFields);
-            case ENCRYPT_ONLY -> encrypt(new Payload(payload), null, withReplayFields, recipientKeyId);
+            case ENCRYPT_ONLY -> encrypt(new Payload(payload), null, signed, recipient);
             case SIGN_THEN_ENCRYPT ->
-                    encrypt(new Payload(sign(payload, withReplayFields)), NESTED_CONTENT_TYPE, Map.of(), recipientKeyId);
+                    encrypt(new Payload(sign(payload, signed)), NESTED_CONTENT_TYPE, Map.of(), recipient);
+            case SIGN_ONLY -> throw new IllegalStateException();
         };
+    }
+
+    /** {@code kind:name} for Kafka and JMS destinations, {@code null} otherwise (HTTP paths change at gateways). */
+    private String brokerName(Destination d) {
+        if (!bindDestination || d == null || d.kind() == Destination.Kind.HTTP_URL || d.kind() == Destination.Kind.HTTP_PATH) {
+            return null;
+        }
+        return d.toString();
+    }
+
+    private static String thumbprint(JWK key) {
+        try {
+            return key.computeThumbprint().toString();
+        } catch (JOSEException e) {
+            throw new MleException(Reason.KEY_NOT_FOUND, "Cannot compute the thumbprint of key '" + key.getKeyID() + "'", e);
+        }
     }
 
     private String sign(byte[] payload, Map<String, Object> headers) {
@@ -228,8 +275,7 @@ final class JosePayloadProtector implements PayloadProtector {
         return jws.serialize();
     }
 
-    private String encrypt(Payload payload, String contentType, Map<String, Object> headers, String recipientKeyId) {
-        JWK key = recipientKeyId == null ? keys.encryptionKey() : keys.encryptionKey(recipientKeyId);
+    private String encrypt(Payload payload, String contentType, Map<String, Object> headers, JWK key) {
         JWEAlgorithm alg = jweAlgorithm != null ? jweAlgorithm : Algorithms.defaultJweAlgorithm(key);
         JWEHeader header = new JWEHeader.Builder(alg, encryptionMethod)
                 .keyID(key.getKeyID())
@@ -263,22 +309,22 @@ final class JosePayloadProtector implements PayloadProtector {
             return switch (mode) {
                 case SIGN_ONLY -> {
                     expectParts(dots, 2, "JWS");
-                    yield checkFreshness(checkSender(verify(compact, false), route, destination), route, destination);
+                    yield checked(verify(compact, false), null, route, destination);
                 }
                 case ENCRYPT_ONLY -> {
                     expectParts(dots, 4, "JWE");
-                    JWEObject jwe = decrypt(compact);
-                    yield checkFreshness(checkSender(new UnprotectedPayload(jwe.getPayload().toBytes(),
-                            jwe.getHeader().getCustomParams(), null, false, true), route, destination), route, destination);
+                    Decrypted d = decrypt(compact);
+                    yield checked(new UnprotectedPayload(d.jwe().getPayload().toBytes(),
+                            d.jwe().getHeader().getCustomParams(), null, false, true), d.key(), route, destination);
                 }
                 case SIGN_THEN_ENCRYPT -> {
                     expectParts(dots, 4, "JWE");
-                    JWEObject jwe = decrypt(compact);
-                    String inner = jwe.getPayload().toString();
+                    Decrypted d = decrypt(compact);
+                    String inner = d.jwe().getPayload().toString();
                     if (countDots(inner) != 2) {
                         throw new MleException(Reason.MALFORMED, "Decrypted content is not a signed JWS");
                     }
-                    yield checkFreshness(checkSender(verify(inner, true), route, destination), route, destination);
+                    yield checked(verify(inner, true), d.key(), route, destination);
                 }
             };
         } catch (MleException e) {
@@ -287,7 +333,52 @@ final class JosePayloadProtector implements PayloadProtector {
         }
     }
 
-    private JWEObject decrypt(String compact) {
+    private record Decrypted(JWEObject jwe, JWK key) {
+    }
+
+    /** Binding (recipient, destination), then sender allow-list, then freshness and replay. */
+    private UnprotectedPayload checked(UnprotectedPayload result, JWK decryptionKey, Route route, Destination destination) {
+        checkBinding(result, decryptionKey, route != null && Boolean.FALSE.equals(route.bindDestinationOverride())
+                ? null : destination);
+        return checkFreshness(checkSender(result, route, destination), route, destination);
+    }
+
+    private void checkBinding(UnprotectedPayload result, JWK decryptionKey, Destination destination) {
+        if (decryptionKey != null) {
+            Object aud = result.headers().get(AUDIENCE);
+            if (aud == null) {
+                if (requireBinding) {
+                    throw new MleException(Reason.MISDIRECTED, "Message names no recipient ('" + AUDIENCE + "')");
+                }
+            } else if (!aud.equals(thumbprint(decryptionKey))) {
+                throw new MleException(Reason.MISDIRECTED,
+                        "Message was signed for another recipient; it was re-encrypted to key '" + decryptionKey.getKeyID() + "'");
+            }
+        }
+        String expected = brokerName(destination);
+        if (expected != null) {
+            Object dst = result.headers().get(DESTINATION);
+            if (dst == null) {
+                if (requireBinding) {
+                    throw new MleException(Reason.MISDIRECTED, "Message names no destination ('" + DESTINATION + "')");
+                }
+            } else if (!expected.equals(dst) && !isRetryOrDeadLetter(expected, dst.toString())) {
+                throw new MleException(Reason.MISDIRECTED, "Message was sent to " + dst + ", received on " + expected);
+            }
+        }
+    }
+
+    /**
+     * Spring Kafka copies failed records unchanged to {@code <topic>-retry[-n]} and {@code <topic>-dlt}
+     * (or {@code <topic>.DLT}); those still carry the original topic.
+     */
+    private static boolean isRetryOrDeadLetter(String received, String sent) {
+        return sent.startsWith(Destination.Kind.KAFKA_TOPIC + ":")
+                && (received.equals(sent + "-dlt") || received.equals(sent + ".DLT")
+                    || received.equals(sent + "-retry") || received.startsWith(sent + "-retry-"));
+    }
+
+    private Decrypted decrypt(String compact) {
         JWEObject jwe;
         try {
             jwe = JWEObject.parse(compact);
@@ -309,7 +400,7 @@ final class JosePayloadProtector implements PayloadProtector {
         } catch (JOSEException e) {
             throw new MleException(Reason.DECRYPTION_FAILED, "JWE decryption failed: " + e.getMessage(), e);
         }
-        return jwe;
+        return new Decrypted(jwe, key);
     }
 
     private UnprotectedPayload verify(String compact, boolean encrypted) {
@@ -418,7 +509,7 @@ final class JosePayloadProtector implements PayloadProtector {
 
     private static void rejectRegisteredNames(Map<String, Object> headers) {
         for (String name : headers.keySet()) {
-            if (ISSUED_AT.equals(name) || MESSAGE_ID.equals(name)
+            if (ISSUED_AT.equals(name) || MESSAGE_ID.equals(name) || AUDIENCE.equals(name) || DESTINATION.equals(name)
                     || JWSHeader.getRegisteredParameterNames().contains(name)
                     || JWEHeader.getRegisteredParameterNames().contains(name)) {
                 throw new IllegalArgumentException("'" + name + "' is a registered JOSE header and cannot be set as a custom header");

@@ -52,7 +52,7 @@ class DeferredMarkingJmsTest {
                         .detectDuplicates(true).duplicateMarking(DuplicateMarking.AFTER_PROCESSING)).build())
                 .build();
         String jose = PayloadProtector.builder().keyProvider(parties.alice()).build()
-                .protect("order-1".getBytes(StandardCharsets.UTF_8));
+                .protect(io.mle.core.route.Destination.jmsQueue("ORDERS"), "order-1".getBytes(StandardCharsets.UTF_8));
         ConnectionFactory raw = new ActiveMQConnectionFactory("vm://8");
         try (Connection c = raw.createConnection()) {
             Session s = c.createSession(false, Session.AUTO_ACKNOWLEDGE);

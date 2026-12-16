@@ -105,11 +105,20 @@ public final class MleJmsCodec {
      * was processed successfully.
      */
     public PendingReplayMark unprotectDeferred(Message m) throws JMSException {
+        return unprotectDeferred(m, null);
+    }
+
+    /**
+     * Like {@link #unprotectDeferred(Message)}, with the route taken from {@code receivedOn}, the queue or
+     * topic the consumer reads. Prefer this: the message's JMSDestination header is written by the sender.
+     * {@code null} falls back to that header.
+     */
+    public PendingReplayMark unprotectDeferred(Message m, jakarta.jms.Destination receivedOn) throws JMSException {
         if (m == null) {
             return null;
         }
         boolean marked = isProtected(m);
-        Destination d = destinationOf(m.getJMSDestination());
+        Destination d = destinationOf(receivedOn != null ? receivedOn : m.getJMSDestination());
         if (m instanceof TextMessage t) {
             String text = t.getText();
             if (text != null && (marked || PayloadProtector.looksLikeJose(text))) {

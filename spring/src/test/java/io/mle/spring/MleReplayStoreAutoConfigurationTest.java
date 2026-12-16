@@ -39,6 +39,7 @@ class MleReplayStoreAutoConfigurationTest {
             .withConfiguration(AutoConfigurations.of(MleAutoConfiguration.class))
             .withBean(KeyProvider.class, PARTIES::bob)
             .withPropertyValues(
+                    "mle.bind-destination=false", // one message is read on several topics here
                     "mle.routes[0].match.kafka-topic=orders.*",
                     "mle.routes[0].max-message-age=7d",
                     "mle.routes[0].detect-duplicates=true",

@@ -53,6 +53,21 @@ public class MleProperties {
 
     private final AllowedAlgorithms allowedAlgorithms = new AllowedAlgorithms();
 
+    /**
+     * Reject inbound messages that do not name their recipient key (rjkt), their Kafka topic / JMS
+     * destination (dst), or, for REST responses, the request they answer (irt). Mismatches are always
+     * rejected. Turn off only while partners on older versions still send.
+     */
+    private boolean requireBinding = true;
+
+    /** Bind Kafka topics and JMS destinations (dst). Turn off when names differ between sender and receiver. */
+    private boolean bindDestination = true;
+
+    public boolean isRequireBinding() { return requireBinding; }
+    public void setRequireBinding(boolean requireBinding) { this.requireBinding = requireBinding; }
+    public boolean isBindDestination() { return bindDestination; }
+    public void setBindDestination(boolean bindDestination) { this.bindDestination = bindDestination; }
+
     /** Algorithms accepted inbound. Empty lists keep the defaults (asymmetric algorithms, AES-GCM only). */
     public AllowedAlgorithms getAllowedAlgorithms() { return allowedAlgorithms; }
 
@@ -118,6 +133,15 @@ public class MleProperties {
          * JMS commit), so a redelivery after a consumer crash is accepted. Overrides mle.replay.duplicate-marking.
          */
         private io.mle.core.DuplicateMarking duplicateMarking;
+
+        /**
+         * Overrides mle.bind-destination for messages received here. Set false for queues and topics that
+         * receive messages sent elsewhere (MQ backout queues, custom dead-letter names).
+         */
+        private Boolean bindDestination;
+
+        public Boolean getBindDestination() { return bindDestination; }
+        public void setBindDestination(Boolean bindDestination) { this.bindDestination = bindDestination; }
 
         public io.mle.core.DuplicateMarking getDuplicateMarking() { return duplicateMarking; }
         public void setDuplicateMarking(io.mle.core.DuplicateMarking duplicateMarking) { this.duplicateMarking = duplicateMarking; }

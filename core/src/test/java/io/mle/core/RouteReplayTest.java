@@ -46,7 +46,8 @@ class RouteReplayTest {
                 .route(Route.kafkaTopic("orders.*").maxMessageAge(Duration.ofDays(7)).detectDuplicates(true))
                 .route(Route.kafkaTopic("audit.*").maxMessageAge(Duration.ZERO))
                 .build();
-        PayloadProtector.Builder b = PayloadProtector.builder().keyProvider(parties.bob()).routes(routes)
+        // One message is replayed on several topics here; destination binding has its own tests.
+        PayloadProtector.Builder b = PayloadProtector.builder().keyProvider(parties.bob()).routes(routes).bindDestination(false)
                 .clock(Clock.fixed(SENT.plus(Duration.ofHours(1)), ZoneOffset.UTC));
         if (cache != null) b.replayCache(cache).detectDuplicates(globalDuplicates);
         return b.build();

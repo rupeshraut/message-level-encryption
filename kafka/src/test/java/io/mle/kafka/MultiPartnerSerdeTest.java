@@ -59,7 +59,13 @@ class MultiPartnerSerdeTest {
                 .isInstanceOf(SerializationException.class)
                 .cause().isInstanceOf(MleException.class)
                 .extracting("reason").isEqualTo(MleException.Reason.SENDER_NOT_ALLOWED);
-        assertThat(hubIn.deserialize("ledger.response", fromLedger)).isEqualTo("forged");
+        // Re-published on the topic that does accept ledger: rejected, it was signed for payments.response.
+        assertThatThrownBy(() -> hubIn.deserialize("ledger.response", fromLedger))
+                .isInstanceOf(SerializationException.class)
+                .cause().isInstanceOf(MleException.class)
+                .extracting("reason").isEqualTo(MleException.Reason.MISDIRECTED);
+        byte[] ledgerReply = new MleSerializer<>(new StringSerializer(), ledger).serialize("ledger.response", "ok");
+        assertThat(hubIn.deserialize("ledger.response", ledgerReply)).isEqualTo("ok");
     }
 
     @Test

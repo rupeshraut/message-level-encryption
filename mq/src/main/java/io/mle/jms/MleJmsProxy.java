@@ -40,12 +40,20 @@ final class MleJmsProxy implements InvocationHandler {
     private final JMSContext context;
     /** For Session, JMSContext and their consumers: message ids waiting for commit (AFTER_PROCESSING routes). */
     private final ReplayState replay;
+    /**
+     * For consumers: the queue or topic the application subscribed to. Inbound routes are picked from it,
+     * never from the message's JMSDestination header, which the sender writes (IBM MQ RFH2) and could
+     * set to another queue's name to get that queue's route.
+     */
+    private final Destination consumerDestination;
 
-    private MleJmsProxy(Object target, MleJmsCodec codec, JMSContext context, ReplayState replay) {
+    private MleJmsProxy(Object target, MleJmsCodec codec, JMSContext context, ReplayState replay,
+                        Destination consumerDestination) {
         this.target = target;
         this.codec = codec;
         this.context = context;
         this.replay = replay;
+        this.consumerDestination = consumerDestination;
     }
 
     /**
@@ -107,6 +115,11 @@ final class MleJmsProxy implements InvocationHandler {
     }
 
     static Object wrap(Object target, MleJmsCodec codec, JMSContext context, ReplayState replay) {
+        return wrap(target, codec, context, replay, null);
+    }
+
+    static Object wrap(Object target, MleJmsCodec codec, JMSContext context, ReplayState replay,
+                       Destination consumerDestination) {
         if (target == null || isWrapped(target)) {
             return target;
         }
@@ -122,7 +135,8 @@ final class MleJmsProxy implements InvocationHandler {
                 .filter(i -> Modifier.isPublic(i.getModifiers()) && visibleFrom(i, loader))
                 .toArray(Class<?>[]::new);
         return Proxy.newProxyInstance(cl, visible, new MleJmsProxy(target, codec, context,
-                replay != null ? replay : (target instanceof Session || target instanceof JMSContext ? stateFor(target) : null)));
+                replay != null ? replay : (target instanceof Session || target instanceof JMSContext ? stateFor(target) : null),
+                consumerDestination));
     }
 
     private static void collect(Class<?> c, Set<Class<?>> out) {
@@ -203,7 +217,7 @@ final class MleJmsProxy implements InvocationHandler {
         // ---- inbound ----
         if (result instanceof Message m && name.startsWith("receive")) {
             if (target instanceof MessageConsumer) {
-                received(codec.unprotectDeferred(m));
+                received(codec.unprotectDeferred(m, consumerDestination));
                 return m;
             }
             if (target instanceof JMSConsumer) {
@@ -218,8 +232,10 @@ final class MleJmsProxy implements InvocationHandler {
         if (result != null && method.getReturnType() != void.class && isWrappable(result)) {
             JMSContext ctx = result instanceof JMSProducer
                     ? (target instanceof JMSContext jc ? jc : context) : null;
-            ReplayState childState = (result instanceof MessageConsumer || result instanceof JMSConsumer) ? replay : null;
-            return wrap(result, codec, ctx, childState);
+            boolean consumer = result instanceof MessageConsumer || result instanceof JMSConsumer;
+            ReplayState childState = consumer ? replay : null;
+            Destination subscribedTo = consumer && args != null && args.length > 0 && args[0] instanceof Destination d ? d : null;
+            return wrap(result, codec, ctx, childState, subscribedTo);
         }
         return result;
     }
@@ -257,7 +273,7 @@ final class MleJmsProxy implements InvocationHandler {
 
     private MessageListener unprotectingListener(MessageListener l) {
         if (l instanceof UnprotectingListener) return l;
-        return new UnprotectingListener(l, codec, replay);
+        return new UnprotectingListener(l, codec, replay, consumerDestination);
     }
 
     /** A message handed over by receive(): record now unless the session commits later. */
@@ -272,7 +288,7 @@ final class MleJmsProxy implements InvocationHandler {
 
     private Message unprotectRuntime(Message m) {
         try {
-            received(codec.unprotectDeferred(m));
+            received(codec.unprotectDeferred(m, consumerDestination));
             return m;
         } catch (JMSException e) {
             throw runtime(e);
@@ -283,13 +299,13 @@ final class MleJmsProxy implements InvocationHandler {
         return new JMSRuntimeException(e.getMessage(), e.getErrorCode(), e);
     }
 
-    private record UnprotectingListener(MessageListener delegate, MleJmsCodec codec, ReplayState replay)
-            implements MessageListener {
+    private record UnprotectingListener(MessageListener delegate, MleJmsCodec codec, ReplayState replay,
+                                        Destination consumerDestination) implements MessageListener {
         @Override
         public void onMessage(Message message) {
             io.mle.core.PendingReplayMark mark;
             try {
-                mark = codec.unprotectDeferred(message);
+                mark = codec.unprotectDeferred(message, consumerDestination);
             } catch (JMSException e) {
                 // Thrown so the provider redelivers / dead-letters instead of handing over ciphertext.
                 throw runtime(e);

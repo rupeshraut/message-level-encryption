@@ -3,6 +3,7 @@ package io.mle.rest.spring;
 import io.mle.core.InboundPolicy;
 import io.mle.core.MleException;
 import io.mle.core.PayloadProtector;
+import io.mle.core.UnprotectedPayload;
 import io.mle.core.route.Destination;
 import io.mle.rest.MleRestSettings;
 import org.springframework.http.HttpHeaders;
@@ -53,6 +54,8 @@ public class MleClientHttpRequestInterceptor implements ClientHttpRequestInterce
             headers.setContentLength(outgoing.length);
         }
         headers.set(MleRestSettings.ACCEPT_HEADER, MleRestSettings.ACCEPT_VALUE);
+        String requestId = MleRestSettings.newRequestId();
+        headers.set(MleRestSettings.REQUEST_ID_HEADER, requestId);
 
         ClientHttpResponse response = execution.execute(request, outgoing);
         byte[] raw;
@@ -63,7 +66,9 @@ public class MleClientHttpRequestInterceptor implements ClientHttpRequestInterce
         byte[] plaintext;
         try {
             if (jose.isPresent()) {
-                plaintext = protector.unprotectWithHeaders(destination, jose.get()).payload();
+                UnprotectedPayload answer = protector.unprotectWithHeaders(destination, jose.get());
+                MleRestSettings.checkInReplyTo(protector, answer, requestId);
+                plaintext = answer.payload();
             } else if (raw.length > 0 && response.getStatusCode().is2xxSuccessful()
                     && protector.inboundPolicy(destination) == InboundPolicy.REQUIRED) {
                 // A successful answer to a protected call must be protected too, or anyone on the path

@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.ClientHttpRequest;
 import org.springframework.http.client.ClientHttpRequestFactory;
 import org.springframework.http.client.ClientHttpResponse;
 import org.springframework.mock.http.client.MockClientHttpRequest;
@@ -103,6 +104,40 @@ class RestClientRoundTripTest {
         assertThatThrownBy(() -> client.post().uri("http://bank/payments").contentType(MediaType.APPLICATION_JSON)
                 .body(Map.of("amount", 10)).retrieve().body(Map.class))
                 .isInstanceOf(io.mle.core.MleException.class).hasMessageContaining("Unprotected 200");
+    }
+
+    private static MockClientHttpResponse json(byte[] body) {
+        MockClientHttpResponse res = new MockClientHttpResponse(body, HttpStatus.OK);
+        res.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+        return res;
+    }
+
+    @Test
+    void replayedProtectedResponseIsRejected() {
+        java.util.concurrent.atomic.AtomicReference<byte[]> recorded = new java.util.concurrent.atomic.AtomicReference<>();
+        ClientHttpRequestFactory recordThenReplay = (uri, method) -> {
+            ClientHttpRequest real = inMemory.createRequest(uri, method);
+            return new MockClientHttpRequest(method, uri) {
+                @Override protected ClientHttpResponse executeInternal() throws IOException {
+                    if (recorded.get() != null) {
+                        return json(recorded.get()); // the old answer again
+                    }
+                    getHeaders().forEach((k, v) -> real.getHeaders().put(k, v));
+                    real.getBody().write(getBodyAsBytes());
+                    ClientHttpResponse res = real.execute();
+                    byte[] body = res.getBody().readAllBytes();
+                    recorded.set(body);
+                    return json(body);
+                }
+            };
+        };
+        RestClient client = RestClient.builder().requestFactory(recordThenReplay).requestInterceptor(interceptor).build();
+        assertThat(client.post().uri("http://bank/payments").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("amount", 10)).retrieve().body(Map.class)).isEqualTo(Map.of("echo", Map.of("amount", 10)));
+        assertThatThrownBy(() -> client.post().uri("http://bank/payments").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("amount", 99)).retrieve().body(Map.class))
+                .isInstanceOf(io.mle.core.MleException.class).extracting("reason")
+                .isEqualTo(io.mle.core.MleException.Reason.MISDIRECTED);
     }
 
     @Test

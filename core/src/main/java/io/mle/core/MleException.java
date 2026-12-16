@@ -29,7 +29,12 @@ public class MleException extends RuntimeException {
         /** The message id ({@code jti}) was already accepted: a replay. */
         REPLAYED,
         /** The message is valid, but its signer is not on the allow-list of the route it arrived on. */
-        SENDER_NOT_ALLOWED
+        SENDER_NOT_ALLOWED,
+        /**
+         * The message is valid, but was signed for another recipient key ({@code rjkt}) or another Kafka
+         * topic / JMS destination ({@code dst}): it was forwarded or re-published.
+         */
+        MISDIRECTED
     }
 
     private final Reason reason;

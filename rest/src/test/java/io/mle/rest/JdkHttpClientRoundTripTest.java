@@ -47,4 +47,36 @@ class JdkHttpClientRoundTripTest {
         assertThat(res.statusCode()).isEqualTo(200);
         assertThat(new String(res.body(), StandardCharsets.UTF_8)).isEqualTo("{\"echo\":{\"amount\":10}}");
     }
+
+    @Test
+    void boundCallAcceptsOnlyTheAnswerToItsOwnRequest() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<byte[]> first = new java.util.concurrent.atomic.AtomicReference<>();
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/payments", ex -> {
+            var env = MleRestSettings.defaults().envelope();
+            var request = keys.server.unprotectWithHeaders(env.unwrap(ex.getRequestBody().readAllBytes()).orElseThrow());
+            String rid = ex.getRequestHeaders().getFirst(MleRestSettings.REQUEST_ID_HEADER);
+            byte[] out = env.wrap(keys.server.protectReply(null, request, "{\"ok\":true}".getBytes(),
+                    java.util.Map.of(MleRestSettings.IN_REPLY_TO, rid)));
+            if (first.get() == null) first.set(out); else out = first.get(); // second call gets a replay
+            ex.sendResponseHeaders(200, out.length);
+            ex.getResponseBody().write(out);
+            ex.close();
+        });
+        server.start();
+        URI uri = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/payments");
+        var mle = new MleHttpClientSupport(keys.client, MleRestSettings.defaults());
+
+        var call = mle.call(uri);
+        var builder = HttpRequest.newBuilder(uri);
+        builder.POST(call.body(builder, "{}".getBytes()));
+        assertThat(HttpClient.newHttpClient().send(builder.build(), call.bodyHandler()).body()).isEqualTo("{\"ok\":true}".getBytes());
+
+        var second = mle.call(uri);
+        var builder2 = HttpRequest.newBuilder(uri);
+        builder2.POST(second.body(builder2, "{}".getBytes()));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> HttpClient.newHttpClient().send(builder2.build(), second.bodyHandler()))
+                .hasRootCauseInstanceOf(io.mle.core.MleException.class)
+                .rootCause().hasMessageContaining("another request");
+    }
 }

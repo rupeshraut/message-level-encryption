@@ -32,6 +32,14 @@ public interface PayloadProtector {
     /** How interceptors treat inbound payloads that are not JOSE objects. */
     InboundPolicy inboundPolicy();
 
+    /**
+     * Whether inbound messages must carry the binding fields (signed recipient, destination, and for REST
+     * responses the request id they answer). Transports use it to decide how strict to be.
+     */
+    default boolean requiresBinding() {
+        return false;
+    }
+
     /** What {@link #protect(byte[])} produces. */
     ProtectionMode mode();
 
@@ -196,6 +204,8 @@ public interface PayloadProtector {
         DuplicateMarking duplicateMarking = DuplicateMarking.ON_RECEIVE;
         Clock clock = Clock.systemUTC();
         Routes routes = Routes.none();
+        boolean requireBinding = true;
+        boolean bindDestination = true;
 
         private Builder() {
         }
@@ -339,6 +349,27 @@ public interface PayloadProtector {
          */
         public Builder routes(Routes routes) {
             this.routes = Objects.requireNonNull(routes, "routes");
+            return this;
+        }
+
+        /**
+         * Messages are bound to their recipient: outbound ones carry a signed {@code rjkt} (thumbprint of the
+         * recipient's encryption key) and, for Kafka and JMS, {@code dst} (topic or queue). Inbound, a
+         * mismatch is always rejected with reason {@code MISDIRECTED}. With this on (the default), a message
+         * without them is rejected too; turn it off only while partners on older versions still send.
+         */
+        public Builder requireBinding(boolean require) {
+            this.requireBinding = require;
+            return this;
+        }
+
+        /**
+         * Whether Kafka topics and JMS destinations are bound ({@code dst}). Turn off when names differ
+         * between sender and receiver, e.g. MirrorMaker topic prefixes or MQ remote queue definitions.
+         * Default on.
+         */
+        public Builder bindDestination(boolean bind) {
+            this.bindDestination = bind;
             return this;
         }
 

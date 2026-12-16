@@ -55,7 +55,8 @@ class MleRoutesAutoConfigurationTest {
             assertThat(p.inboundPolicy(Destination.jmsTopic("EVENTS"))).isEqualTo(InboundPolicy.OPTIONAL);
             assertThat(ctx.getBean(Routes.class).explicitReplyKey("payments-sig-9")).isEqualTo("ledger-enc-t1");
 
-            String fromLedger = PayloadProtector.builder().keyProvider(NET.get("ledger")).build().protect(MESSAGE);
+            String fromLedger = PayloadProtector.builder().keyProvider(NET.get("ledger")).build()
+                    .protect(Destination.kafkaTopic("payments.response"), MESSAGE);
             assertThatThrownBy(() -> p.unprotectWithHeaders(Destination.kafkaTopic("payments.response"), fromLedger))
                     .isInstanceOf(MleException.class).extracting("reason")
                     .isEqualTo(MleException.Reason.SENDER_NOT_ALLOWED);

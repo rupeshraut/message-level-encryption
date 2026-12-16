@@ -66,7 +66,8 @@ public class MleAutoConfiguration {
                     .inboundPolicy(spec.getInboundPolicy())
                     .maxMessageAge(spec.getMaxMessageAge())
                     .detectDuplicates(spec.getDetectDuplicates())
-                    .duplicateMarking(spec.getDuplicateMarking());
+                    .duplicateMarking(spec.getDuplicateMarking())
+                    .bindDestination(spec.getBindDestination());
             b.route(route);
         }
         for (MleProperties.ReplyKey k : properties.getReply().getKeys()) {
@@ -107,6 +108,8 @@ public class MleAutoConfiguration {
                 .mode(properties.getMode())
                 .inboundPolicy(properties.getInboundPolicy())
                 .enabledWhen(mleSwitch)
+                .requireBinding(properties.isRequireBinding())
+                .bindDestination(properties.isBindDestination())
                 .encryptionMethod(EncryptionMethod.parse(properties.getEncryptionMethod()));
         boolean routeWantsDuplicates = routeTable.routes().stream()
                 .anyMatch(r -> Boolean.TRUE.equals(r.detectDuplicatesOverride()));
