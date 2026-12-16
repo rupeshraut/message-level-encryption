@@ -37,6 +37,12 @@ public final class MleKafkaConfig {
      */
     public static final String ENABLED = "mle.enabled";
 
+    /**
+     * Consumer side: {@code reject} fails null values (tombstones), which cannot be signed, so a producer
+     * with write access cannot delete compacted keys unnoticed. Default {@code allow}, for compacted topics.
+     */
+    public static final String TOMBSTONES = "mle.tombstones";
+
     /** Record header that marks a protected value. Value: {@link #HEADER_VALUE}. */
     public static final String HEADER = "mle-protected";
     public static final String KEY_HEADER = "mle-key-protected";

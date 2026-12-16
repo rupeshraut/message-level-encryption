@@ -10,3 +10,8 @@ dependencies {
     testImplementation("com.h2database:h2")
     testImplementation(libs.bcpkix)
 }
+
+// Pkcs11KeyStoreTest runs against SoftHSM 2 when it is installed; the token config lives in build/.
+tasks.test {
+    environment("SOFTHSM2_CONF", layout.buildDirectory.file("softhsm/softhsm2.conf").get().asFile.path)
+}

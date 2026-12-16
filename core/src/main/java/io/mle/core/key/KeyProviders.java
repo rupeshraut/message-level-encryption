@@ -85,6 +85,35 @@ public final class KeyProviders {
         }
     }
 
+    /**
+     * Opens an HSM through PKCS#11 (the JDK's SunPKCS11 provider) as a key store, for
+     * {@link #fromKeyStore(KeyStore, char[], KeyStore, String, String, PeerKeyPolicy)}. Private keys stay in
+     * the device; signing and decryption run there. Each private key entry needs a certificate, and its
+     * alias becomes the kid. Use RSA keys: the JOSE ECDH-ES decrypter needs the raw EC private key.
+     *
+     * @param config SunPKCS11 configuration: a file path, or the configuration text itself starting with
+     *               {@code --} (e.g. {@code "--name=hsm\nlibrary=/usr/lib/libCryptoki2_64.so\nslot=0"})
+     * @param pin    the token (user) PIN
+     */
+    public static KeyStore loadPkcs11(String config, char[] pin) {
+        try {
+            java.security.Provider base = java.security.Security.getProvider("SunPKCS11");
+            if (base == null) {
+                throw new IllegalStateException("The SunPKCS11 provider is not available in this JDK");
+            }
+            java.security.Provider provider = base.configure(config);
+            // Registered so that JCA picks it for operations on its (non-exportable) keys.
+            if (java.security.Security.getProvider(provider.getName()) == null) {
+                java.security.Security.addProvider(provider);
+            }
+            KeyStore ks = KeyStore.getInstance("PKCS11", provider);
+            ks.load(null, pin);
+            return ks;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Cannot open the PKCS#11 key store: " + e.getMessage(), e);
+        }
+    }
+
     /** Loads a PKCS12 or JKS key store from a stream. */
     public static KeyStore loadKeyStore(InputStream in, String type, char[] storePassword) {
         try {

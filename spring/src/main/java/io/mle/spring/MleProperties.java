@@ -538,6 +538,16 @@ public class MleProperties {
         /** Password of private key entries. Defaults to the store password. */
         private String keyPassword;
 
+        /**
+         * Own keys in an HSM: SunPKCS11 configuration (a file path, or the text itself starting with --).
+         * Used instead of location; password is the token PIN. Use RSA or EC signing keys and EC encryption
+         * keys (ECDH-ES), or the HSM vendor's JCA provider for RSA-OAEP decryption.
+         */
+        private String pkcs11Config;
+
+        public String getPkcs11Config() { return pkcs11Config; }
+        public void setPkcs11Config(String pkcs11Config) { this.pkcs11Config = pkcs11Config; }
+
         public Resource getLocation() {
             return location;
         }

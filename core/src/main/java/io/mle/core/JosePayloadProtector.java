@@ -116,6 +116,12 @@ final class JosePayloadProtector implements PayloadProtector {
         this.routes = b.routes;
         this.requireBinding = b.requireBinding;
         this.bindDestination = b.bindDestination;
+        if (mode == ProtectionMode.ENCRYPT_ONLY) {
+            log.warn("Protection mode ENCRYPT_ONLY: inbound messages are not signed, so anyone holding this"
+                    + " application's public encryption key can send accepted messages. Use SIGN_THEN_ENCRYPT.");
+        } else if (mode == ProtectionMode.SIGN_ONLY) {
+            log.warn("Protection mode SIGN_ONLY: payloads travel in clear (signed, not encrypted).");
+        }
         this.strictRoutes = b.strictRoutes != null ? b.strictRoutes
                 : b.routes.routes().stream().anyMatch(r -> !r.acceptFromPatterns().isEmpty());
     }
@@ -549,15 +555,50 @@ final class JosePayloadProtector implements PayloadProtector {
 
     private static JWSSigner signer(JWK key) throws JOSEException {
         if (key instanceof RSAKey rsa) {
-            return new RSASSASigner(rsa);
+            // toPrivateKey() also returns a non-exportable handle (PKCS#11 / HSM) that has no RSA key material.
+            java.security.PrivateKey pk = rsa.toPrivateKey();
+            RSASSASigner signer = new RSASSASigner(pk);
+            java.security.Provider hsm = hsmProvider(pk);
+            if (hsm != null) {
+                signer.getJCAContext().setProvider(hsm);
+            }
+            return signer;
         }
         if (key instanceof ECKey ec) {
-            return new ECDSASigner(ec);
+            java.security.PrivateKey pk = ec.toPrivateKey();
+            java.security.Provider hsm = hsmProvider(pk);
+            if (hsm == null) {
+                return new ECDSASigner(ec);
+            }
+            ECDSASigner signer = new ECDSASigner(pk, ec.getCurve());
+            signer.getJCAContext().setProvider(hsm);
+            return signer;
         }
         if (key instanceof OctetSequenceKey oct) {
             return new MACSigner(oct);
         }
         throw new MleException(Reason.PROTECTION_FAILED, "Unsupported signing key type " + key.getKeyType());
+    }
+
+    /**
+     * For a private key that is only a handle into an HSM (not an {@code RSAPrivateKey}), the installed
+     * provider that can use it, so Nimbus runs the operation there. {@code null} for ordinary keys.
+     */
+    static java.security.Provider hsmProvider(java.security.PrivateKey key) {
+        if (key == null || key instanceof java.security.interfaces.RSAPrivateKey
+                || key instanceof java.security.interfaces.ECPrivateKey) {
+            return null;
+        }
+        String probe = "EC".equals(key.getAlgorithm()) ? "SHA256withECDSA" : "SHA256withRSA";
+        for (java.security.Provider p : java.security.Security.getProviders()) {
+            try {
+                java.security.Signature.getInstance(probe, p).initSign(key);
+                return p;
+            } catch (java.security.GeneralSecurityException | RuntimeException e) {
+                // not this one
+            }
+        }
+        return null;
     }
 
     private static JWSVerifier verifier(JWK key) throws JOSEException {
@@ -588,10 +629,23 @@ final class JosePayloadProtector implements PayloadProtector {
 
     private static JWEDecrypter decrypter(JWK key, JWEAlgorithm alg) throws JOSEException {
         if (key instanceof RSAKey rsa) {
-            return new RSADecrypter(rsa);
+            java.security.PrivateKey pk = rsa.toPrivateKey();
+            RSADecrypter decrypter = new RSADecrypter(pk);
+            java.security.Provider hsm = hsmProvider(pk);
+            if (hsm != null) {
+                decrypter.getJCAContext().setKeyEncryptionProvider(hsm);
+            }
+            return decrypter;
         }
         if (key instanceof ECKey ec) {
-            return new ECDHDecrypter(ec);
+            java.security.PrivateKey pk = ec.toPrivateKey();
+            java.security.Provider hsm = hsmProvider(pk);
+            if (hsm == null) {
+                return new ECDHDecrypter(ec);
+            }
+            // No provider pinned: KeyAgreement.init picks the HSM's provider for the handle by itself, and
+            // the AES key unwrap that follows must stay with the default providers.
+            return new ECDHDecrypter(pk, null, ec.getCurve());
         }
         if (key instanceof OctetSequenceKey oct) {
             return JWEAlgorithm.DIR.equals(alg) ? new DirectDecrypter(oct) : new AESDecrypter(oct);

@@ -220,6 +220,22 @@ public class MleAutoConfiguration {
         }
     }
 
+    /** Own keys in an HSM over PKCS#11 (mle.keys.key-store.pkcs11-config), partner certificates in a trust store. */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnMissingBean(KeyProvider.class)
+    @ConditionalOnProperty(prefix = "mle.keys", name = {"key-store.pkcs11-config", "trust-store.location"})
+    static class Pkcs11Keys {
+
+        @Bean
+        KeyProvider mleKeyProvider(MleProperties properties) {
+            MleProperties.Keys keys = properties.getKeys();
+            MleProperties.Store ks = keys.getKeyStore();
+            KeyStore hsm = KeyProviders.loadPkcs11(ks.getPkcs11Config(), chars(ks.getPassword()));
+            return KeyProviders.fromKeyStore(hsm, null, load(keys.getTrustStore()),
+                    keys.getSigningKeyId(), keys.getEncryptionKeyId(), peerKeyPolicy(keys));
+        }
+    }
+
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnMissingBean(KeyProvider.class)
     @ConditionalOnProperty(prefix = "mle.keys.vault", name = {"address", "secret-path"})
