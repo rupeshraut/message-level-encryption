@@ -45,6 +45,7 @@ class RestClientRoundTripTest {
     private final ClientHttpRequestFactory inMemory = (uri, method) -> new MockClientHttpRequest(method, uri) {
         @Override protected ClientHttpResponse executeInternal() throws IOException {
             MockHttpServletRequest sreq = new MockHttpServletRequest(method.name(), uri.getPath());
+            sreq.setServletPath(uri.getPath());
             getHeaders().forEach((k, v) -> v.forEach(val -> sreq.addHeader(k, val)));
             if (getHeaders().getContentType() != null) sreq.setContentType(getHeaders().getContentType().toString());
             sreq.setContent(getBodyAsBytes());

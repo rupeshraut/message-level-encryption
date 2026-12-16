@@ -61,6 +61,7 @@ class MultiPartnerRestTest {
         @Override protected ClientHttpResponse executeInternal() throws IOException {
             PayloadProtector server = uri.getHost().startsWith("cards") ? cards : ledger;
             MockHttpServletRequest sreq = new MockHttpServletRequest(method.name(), uri.getPath());
+            sreq.setServletPath(uri.getPath());
             getHeaders().forEach((k, v) -> v.forEach(val -> sreq.addHeader(k, val)));
             sreq.setContentType("application/json");
             sreq.setContent(getBodyAsBytes());
@@ -116,6 +117,7 @@ class MultiPartnerRestTest {
 
     private static MockHttpServletResponse call(MleServletFilter filter, String path, PayloadProtector caller) throws Exception {
         MockHttpServletRequest req = new MockHttpServletRequest("POST", path);
+        req.setServletPath(path);
         req.setContentType("application/json");
         req.setContent(SETTINGS.envelope().wrap(caller.protect("{\"q\":1}".getBytes(StandardCharsets.UTF_8))));
         MockHttpServletResponse res = new MockHttpServletResponse();

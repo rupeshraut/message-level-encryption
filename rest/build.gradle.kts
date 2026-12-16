@@ -24,4 +24,5 @@ dependencies {
     testImplementation("org.springframework.boot:spring-boot-test")
     testImplementation("tools.jackson.core:jackson-databind")
     testImplementation(project(":spring"))
+    testImplementation("org.apache.tomcat.embed:tomcat-embed-core")
 }

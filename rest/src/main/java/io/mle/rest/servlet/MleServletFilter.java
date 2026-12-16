@@ -114,10 +114,17 @@ public class MleServletFilter implements Filter {
         response.flushBuffer();
     }
 
-    private static String pathOf(HttpServletRequest request) {
-        String uri = request.getRequestURI();
-        String ctx = request.getContextPath();
-        return (uri != null && ctx != null && !ctx.isEmpty() && uri.startsWith(ctx)) ? uri.substring(ctx.length()) : uri;
+    /**
+     * The path the container dispatches on: decoded and normalized ({@code servletPath + pathInfo}),
+     * never the raw {@code getRequestURI()}. The raw URI keeps {@code ..}, {@code ;} path parameters and
+     * percent-encoding, so {@code /actuator/..;/payments} would match an excluded {@code /actuator/**}
+     * (or miss a {@code /payments/**} route) while the container still routes it to {@code /payments}.
+     */
+    static String pathOf(HttpServletRequest request) {
+        String servletPath = request.getServletPath();
+        String pathInfo = request.getPathInfo();
+        String path = (servletPath == null ? "" : servletPath) + (pathInfo == null ? "" : pathInfo);
+        return path.isEmpty() ? "/" : path;
     }
 
     private static boolean hasBody(HttpServletRequest request) {

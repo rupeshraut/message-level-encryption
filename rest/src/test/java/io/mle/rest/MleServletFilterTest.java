@@ -35,6 +35,9 @@ class MleServletFilterTest {
 
     private MockHttpServletResponse run(MleServletFilter filter, MockHttpServletRequest req) throws Exception {
         MockHttpServletResponse res = new MockHttpServletResponse();
+        if (req.getServletPath().isEmpty()) {
+            req.setServletPath(req.getRequestURI()); // what a container sets for a DispatcherServlet on "/"
+        }
         filter.doFilter(req, res, new MockFilterChain(app));
         return res;
     }
