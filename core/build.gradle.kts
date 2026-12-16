@@ -1,6 +1,6 @@
 plugins {
     id("mle.java-library")
-    `java-test-fixtures`
+    `java-test-fixtures` // virtual-thread and SoftHsm helpers, shared with the other modules' tests
 }
 
 description = "Framework-agnostic JWS/JWE payload protection built on Nimbus JOSE+JWT"
@@ -14,14 +14,15 @@ dependencies {
     testImplementation(libs.bcpkix)
 }
 
-// Pkcs11KeyStoreTest runs against SoftHSM 2 when it is installed; the token config lives in build/.
+// HSM tests run against SoftHSM2 when it is installed (apt install softhsm2, brew install softhsm) and are
+// skipped otherwise. The tests write the token config at this path.
 tasks.test {
-    environment("SOFTHSM2_CONF", layout.buildDirectory.file("softhsm/softhsm2.conf").get().asFile.path)
+    environment("SOFTHSM2_CONF", layout.buildDirectory.file("softhsm/softhsm2.conf").get().asFile.absolutePath)
 }
 
-// The test fixtures (io.mle.testing: virtual-thread helpers) are shared with the other modules' tests only:
+// The test fixtures (io.mle.testing) are shared with the other modules' tests only:
 // keep them out of the published Maven artifact.
-val javaComponent = components["java"] as AdhocComponentWithVariants
-listOf("testFixturesApiElements", "testFixturesRuntimeElements").forEach {
-    javaComponent.withVariantsFromConfiguration(configurations[it]) { skip() }
+(components["java"] as AdhocComponentWithVariants).apply {
+    withVariantsFromConfiguration(configurations["testFixturesApiElements"]) { skip() }
+    withVariantsFromConfiguration(configurations["testFixturesRuntimeElements"]) { skip() }
 }

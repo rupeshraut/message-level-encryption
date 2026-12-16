@@ -69,17 +69,8 @@ Certificate revocation is not checked.
 
 ## Keys in an HSM
 
-```yaml
-mle:
-  keys:
-    key-store:
-      pkcs11-config: /etc/mle/luna.cfg      # SunPKCS11 config (library=..., slot=...)
-      password: ${HSM_PIN}
-    trust-store:
-      location: file:/etc/mle/partners.p12
-```
-
-Each private key needs a certificate entry; the alias is the kid. Signing (PS256/RS256 with RSA keys,
-ES256/384 with EC keys) and ECDH-ES decryption with EC keys run inside the device and are tested
-against SoftHSM 2. The JDK's SunPKCS11 provider has no RSA-OAEP, so RSA encryption keys in an HSM need
-the vendor's JCA provider (Luna, nShield) registered; otherwise use EC encryption keys.
+See [hsm.md](hsm.md): `mle.keys.hsm.*` with `HsmKeyProvider` keeps own private keys in the device
+(PS256/ES256 signing, RSA-OAEP-256 via the vendor provider or the raw-RSA mode, ECDH-ES). Partner keys
+loaded for an HSM setup go through the same `PeerKeyPolicy` (pins, trust anchors, validity). Without
+Spring, `KeyProviders.loadPkcs11(config, pin)` plus `KeyProviders.fromKeyStore(...)` also works for
+RSA/EC signing and ECDH-ES decryption; the protector runs the operations in the HSM's provider.

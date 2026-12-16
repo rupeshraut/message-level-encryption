@@ -13,6 +13,7 @@ import io.mle.core.PayloadProtector;
 import io.mle.core.key.JwkSetKeyProvider;
 import io.mle.core.key.KeyProvider;
 import io.mle.core.key.KeyProviders;
+import io.mle.core.key.hsm.HsmKeyProvider;
 import io.mle.core.key.vault.VaultAuth;
 import io.mle.core.key.vault.VaultKeyProvider;
 import io.mle.core.route.Destination;
@@ -26,6 +27,7 @@ import java.text.ParseException;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBooleanProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -189,6 +191,7 @@ public class MleAutoConfiguration {
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnMissingBean(KeyProvider.class)
     @ConditionalOnProperty(prefix = "mle.keys", name = {"own-jwks", "peer-jwks"})
+    @ConditionalOnBooleanProperty(name = "mle.keys.hsm.enabled", havingValue = false, matchIfMissing = true)
     static class JwksKeys {
 
         @Bean
@@ -207,6 +210,7 @@ public class MleAutoConfiguration {
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnMissingBean(KeyProvider.class)
     @ConditionalOnProperty(prefix = "mle.keys", name = {"key-store.location", "trust-store.location"})
+    @ConditionalOnBooleanProperty(name = "mle.keys.hsm.enabled", havingValue = false, matchIfMissing = true)
     static class KeyStoreKeys {
 
         @Bean
@@ -220,31 +224,23 @@ public class MleAutoConfiguration {
         }
     }
 
-    /** Own keys in an HSM over PKCS#11 (mle.keys.key-store.pkcs11-config), partner certificates in a trust store. */
-    @Configuration(proxyBeanMethods = false)
-    @ConditionalOnMissingBean(KeyProvider.class)
-    @ConditionalOnProperty(prefix = "mle.keys", name = {"key-store.pkcs11-config", "trust-store.location"})
-    static class Pkcs11Keys {
-
-        @Bean
-        KeyProvider mleKeyProvider(MleProperties properties) {
-            MleProperties.Keys keys = properties.getKeys();
-            MleProperties.Store ks = keys.getKeyStore();
-            KeyStore hsm = KeyProviders.loadPkcs11(ks.getPkcs11Config(), chars(ks.getPassword()));
-            return KeyProviders.fromKeyStore(hsm, null, load(keys.getTrustStore()),
-                    keys.getSigningKeyId(), keys.getEncryptionKeyId(), peerKeyPolicy(keys));
-        }
-    }
-
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnMissingBean(KeyProvider.class)
     @ConditionalOnProperty(prefix = "mle.keys.vault", name = {"address", "secret-path"})
+    @ConditionalOnBooleanProperty(name = "mle.keys.hsm.enabled", havingValue = false, matchIfMissing = true)
     static class VaultKeys {
 
         @Bean
         KeyProvider mleKeyProvider(MleProperties properties) {
             MleProperties.Keys keys = properties.getKeys();
-            MleProperties.Vault v = keys.getVault();
+            return builder(keys.getVault())
+                    .signingKeyId(keys.getSigningKeyId())
+                    .encryptionKeyId(keys.getEncryptionKeyId())
+                    .peerKeyPolicy(peerKeyPolicy(keys))
+                    .build();
+        }
+
+        static VaultKeyProvider.Builder builder(MleProperties.Vault v) {
             VaultAuth auth;
             if (hasText(v.getToken())) {
                 auth = VaultAuth.token(v.getToken());
@@ -265,11 +261,65 @@ public class MleAutoConfiguration {
                     .peerKeysField(v.getPeerKeysField())
                     .refreshInterval(v.getRefreshInterval())
                     .maxStaleness(v.getMaxStaleness())
-                    .allowInsecure(v.isAllowInsecure())
+                    .allowInsecure(v.isAllowInsecure());
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnMissingBean(KeyProvider.class)
+    @ConditionalOnBooleanProperty(name = "mle.keys.hsm.enabled")
+    static class HsmKeys {
+
+        @Bean
+        KeyProvider mleKeyProvider(MleProperties properties) {
+            MleProperties.Keys keys = properties.getKeys();
+            MleProperties.Hsm h = keys.getHsm();
+            HsmKeyProvider.Builder b = HsmKeyProvider.builder()
+                    .keyStoreType(h.getKeyStoreType())
+                    .pin(chars(h.getPin()))
+                    .keyIds(h.getKeyIds())
+                    .oaepMode(h.getOaepMode())
                     .signingKeyId(keys.getSigningKeyId())
                     .encryptionKeyId(keys.getEncryptionKeyId())
-                    .peerKeyPolicy(peerKeyPolicy(keys))
-                    .build();
+                    .peers(peers(keys));
+            if (hasText(h.getProvider())) {
+                b.provider(h.getProvider());
+            } else if (hasText(h.getConfig())) {
+                b.pkcs11Config(h.getConfig());
+            } else if (hasText(h.getLibrary())) {
+                b.pkcs11Config("--name=mle\nlibrary=" + h.getLibrary() + "\n"
+                        + (h.getSlot() != null ? "slot=" + h.getSlot() : "slotListIndex=" + h.getSlotListIndex()) + "\n");
+            } else {
+                throw new IllegalStateException("mle.keys.hsm.enabled=true needs mle.keys.hsm.config, library or provider");
+            }
+            return b.build();
+        }
+
+        /** Partner public keys for an HSM setup: peer-jwks, trust-store or Vault, in that order. */
+        private static KeyProvider peers(MleProperties.Keys keys) {
+            if (keys.getPeerJwks() != null) {
+                return JwkSetKeyProvider.builder().ownKeys(new JWKSet()).peerKeys(parse(read(keys.getPeerJwks())))
+                        .peerKeyPolicy(peerKeyPolicy(keys)).build();
+            }
+            if (keys.getTrustStore().getLocation() != null) {
+                try {
+                    JWKSet peer = JWKSet.load(load(keys.getTrustStore()), null).toPublicJWKSet();
+                    return JwkSetKeyProvider.builder().ownKeys(new JWKSet()).peerKeys(peer)
+                            .peerKeyPolicy(peerKeyPolicy(keys)).build();
+                } catch (java.security.KeyStoreException e) {
+                    throw new IllegalStateException("Cannot read the trust store: " + e.getMessage(), e);
+                }
+            }
+            MleProperties.Vault v = keys.getVault();
+            if (hasText(v.getAddress()) && (hasText(v.getPeerSecretPath()) || hasText(v.getSecretPath()))) {
+                return VaultKeys.builder(v)
+                        .secretPath(hasText(v.getPeerSecretPath()) ? v.getPeerSecretPath() : v.getSecretPath())
+                        .peerSecretPath(null)
+                        .peerKeyPolicy(peerKeyPolicy(keys))
+                        .build();
+            }
+            throw new IllegalStateException("With mle.keys.hsm, set the partner keys: mle.keys.peer-jwks, "
+                    + "mle.keys.trust-store.location or mle.keys.vault.address and peer-secret-path");
         }
     }
 

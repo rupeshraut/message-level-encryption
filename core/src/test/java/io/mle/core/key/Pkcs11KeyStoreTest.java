@@ -37,32 +37,10 @@ class Pkcs11KeyStoreTest {
 
     @Test
     void signsAndDecryptsWithNonExportableHsmKeys() throws Exception {
-        String lib = System.getenv().getOrDefault("MLE_SOFTHSM_LIB", "/usr/lib/softhsm/libsofthsm2.so");
-        String confEnv = System.getenv("SOFTHSM2_CONF");
-        assumeTrue(Files.exists(Path.of(lib)) && confEnv != null, "SoftHSM 2 not available");
-        Path conf = Path.of(confEnv);
-        Path tokens = conf.resolveSibling("tokens");
-        if (Files.exists(tokens)) {
-            try (var walk = Files.walk(tokens)) {
-                walk.sorted(java.util.Comparator.reverseOrder()).forEach(f -> f.toFile().delete());
-            }
-        }
-        Files.createDirectories(tokens);
-        Files.writeString(conf, "directories.tokendir = " + tokens + "\nobjectstore.backend = file\n");
-        ProcessBuilder pb = new ProcessBuilder("softhsm2-util", "--init-token", "--free", "--label", "mle",
-                "--so-pin", "5678", "--pin", "1234").redirectErrorStream(true);
-        pb.environment().put("SOFTHSM2_CONF", confEnv);
-        Process p = pb.start();
-        String out = new String(p.getInputStream().readAllBytes(), UTF_8);
-        assumeTrue(p.waitFor() == 0, "softhsm2-util failed: " + out);
-
-        KeyStore hsm = KeyProviders.loadPkcs11("--name=mle-test\nlibrary=" + lib + "\nslotListIndex=0\n"
-                + "attributes(generate,*,*) = {\n CKA_TOKEN = true\n}\n"
-                + "attributes(generate,CKO_PRIVATE_KEY,*) = {\n CKA_EXTRACTABLE = false\n CKA_SENSITIVE = true\n}\n"
-                + "attributes(generate,CKO_PRIVATE_KEY,CKK_EC) = {\n CKA_DERIVE = true\n}\n"
-                // The ECDH shared secret is read back to derive the content key (in software, as for any JWE).
-                + "attributes(*,CKO_SECRET_KEY,*) = {\n CKA_SENSITIVE = false\n CKA_EXTRACTABLE = true\n}\n",
-                "1234".toCharArray());
+        String lib = io.mle.core.key.hsm.SoftHsm.library();
+        assumeTrue(lib != null, "SoftHSM 2 not available");
+        String config = io.mle.core.key.hsm.SoftHsm.initToken(lib).replace("--name=MleSoftHsm", "--name=MleKeyStoreTest");
+        KeyStore hsm = KeyProviders.loadPkcs11(config, io.mle.core.key.hsm.SoftHsm.PIN.toCharArray());
         // RSA signing key (PS256 in the HSM) and EC P-256 encryption key (ECDH-ES in the HSM). The JDK's
         // SunPKCS11 provider has no RSA-OAEP, so RSA decryption in an HSM needs the vendor's JCA provider.
         hsmKey(hsm, "bob-sig", "RSA", 2048, "SHA256withRSA");
