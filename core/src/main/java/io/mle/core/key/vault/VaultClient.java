@@ -13,6 +13,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
+import java.util.concurrent.locks.ReentrantLock;
 
 /** Minimal Vault HTTP client on the JDK HttpClient: KV v1/v2 reads and AppRole login. */
 final class VaultClient {
@@ -24,8 +25,19 @@ final class VaultClient {
     private final Duration timeout;
     private final Clock clock;
 
-    private String cachedToken;
-    private Instant tokenExpiry = Instant.MIN;
+    /**
+     * Guards the AppRole login. A lock rather than {@code synchronized}: the login is a blocking HTTP
+     * call, and on Java 21-23 a virtual thread blocked inside a monitor pins its carrier thread.
+     */
+    private final ReentrantLock loginLock = new ReentrantLock();
+    /** Token and expiry published together, so the lock-free fast path never pairs a token with the wrong expiry. */
+    private volatile Lease lease;
+
+    private record Lease(String token, Instant expiry) {
+        boolean validAt(Instant now) {
+            return now.isBefore(expiry);
+        }
+    }
 
     VaultClient(HttpClient http, URI address, String namespace, VaultAuth auth, Duration timeout, Clock clock) {
         this.http = http;
@@ -54,14 +66,29 @@ final class VaultClient {
         }
     }
 
-    private synchronized String token() {
+    private String token() {
         if (auth instanceof VaultAuth.Token t) {
             return t.token();
         }
-        VaultAuth.AppRole role = (VaultAuth.AppRole) auth;
-        if (cachedToken != null && clock.instant().isBefore(tokenExpiry)) {
-            return cachedToken;
+        Lease current = lease;
+        if (current != null && current.validAt(clock.instant())) {
+            return current.token();
         }
+        loginLock.lock();
+        try {
+            current = lease;
+            if (current != null && current.validAt(clock.instant())) {
+                return current.token();
+            }
+            current = login((VaultAuth.AppRole) auth);
+            lease = current;
+            return current.token();
+        } finally {
+            loginLock.unlock();
+        }
+    }
+
+    private Lease login(VaultAuth.AppRole role) {
         String apiPath = "auth/" + role.mount() + "/login";
         HttpRequest.Builder req = request(apiPath)
                 .header("Content-Type", "application/json")
@@ -69,11 +96,13 @@ final class VaultClient {
         Map<String, Object> body = send(req, apiPath);
         try {
             Map<String, Object> authBlock = JSONObjectUtils.getJSONObject(body, "auth");
-            cachedToken = JSONObjectUtils.getString(authBlock, "client_token");
-            long lease = authBlock.get("lease_duration") instanceof Number n ? n.longValue() : 0L;
+            String token = JSONObjectUtils.getString(authBlock, "client_token");
+            if (token == null) {
+                throw new MleException(Reason.KEY_NOT_FOUND, "Vault AppRole login returned no client_token");
+            }
+            long seconds = authBlock.get("lease_duration") instanceof Number n ? n.longValue() : 0L;
             // Log in again at 80% of the lease; a zero lease means a non-expiring token.
-            tokenExpiry = lease > 0 ? clock.instant().plusSeconds(lease * 8 / 10) : Instant.MAX;
-            return cachedToken;
+            return new Lease(token, seconds > 0 ? clock.instant().plusSeconds(seconds * 8 / 10) : Instant.MAX);
         } catch (ParseException | NullPointerException e) {
             throw new MleException(Reason.KEY_NOT_FOUND, "Unexpected Vault AppRole login response", e);
         }

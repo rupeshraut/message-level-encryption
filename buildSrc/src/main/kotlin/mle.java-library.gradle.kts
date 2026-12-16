@@ -33,6 +33,15 @@ tasks.withType<Test>().configureEach {
     useJUnitPlatform()
 }
 
+// The library is compiled for Java 17 (release 17 above) whatever JDK runs Gradle. To run the tests on
+// another installed JDK, e.g. the 17 baseline or 25:  ./gradlew test -PtestJava=17
+// Gradle finds JDKs in the usual places; add others with -Porg.gradle.java.installations.paths=/path/to/jdk
+providers.gradleProperty("testJava").orNull?.let { version ->
+    tasks.withType<Test>().configureEach {
+        javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(version) }
+    }
+}
+
 publishing {
     publications { create<MavenPublication>("maven") { from(components["java"]) } }
 }

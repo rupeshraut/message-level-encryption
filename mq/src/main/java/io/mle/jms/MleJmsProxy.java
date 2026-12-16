@@ -64,18 +64,36 @@ final class MleJmsProxy implements InvocationHandler {
             this.ackOnContextAcknowledge = contextClientAck;
         }
 
-        synchronized void add(io.mle.core.PendingReplayMark mark) {
-            pending.add(mark);
+        // A lock rather than synchronized, so listener threads (virtual ones too) never hold a monitor here.
+        private final java.util.concurrent.locks.ReentrantLock lock = new java.util.concurrent.locks.ReentrantLock();
+
+        void add(io.mle.core.PendingReplayMark mark) {
+            lock.lock();
+            try {
+                pending.add(mark);
+            } finally {
+                lock.unlock();
+            }
         }
 
-        synchronized void remove(io.mle.core.PendingReplayMark mark) {
-            pending.remove(mark);
+        void remove(io.mle.core.PendingReplayMark mark) {
+            lock.lock();
+            try {
+                pending.remove(mark);
+            } finally {
+                lock.unlock();
+            }
         }
 
-        synchronized java.util.List<io.mle.core.PendingReplayMark> drain() {
-            java.util.List<io.mle.core.PendingReplayMark> out = java.util.List.copyOf(pending);
-            pending.clear();
-            return out;
+        java.util.List<io.mle.core.PendingReplayMark> drain() {
+            lock.lock();
+            try {
+                java.util.List<io.mle.core.PendingReplayMark> out = java.util.List.copyOf(pending);
+                pending.clear();
+                return out;
+            } finally {
+                lock.unlock();
+            }
         }
     }
 

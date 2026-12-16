@@ -94,3 +94,9 @@ with `sessionTransacted=true`, the usual IBM MQ setup), on `acknowledge()` of a 
 `JMSContext`, or when `onMessage` returns for a non-transacted listener. A rollback drops it. In other
 acknowledge modes the message is acknowledged on receive, so the id is recorded then.
 See [docs/multi-partner.md](../docs/multi-partner.md#message-age-and-duplicates-per-route).
+
+## Virtual threads
+
+Nothing to configure: on Java 21+ with `spring.threads.virtual.enabled=true`, `@JmsListener` containers
+run on virtual threads and the wrapped factory works there, including duplicate marking on commit. The
+JMS provider's own client may still pin carriers on Java 21-23. See [virtual threads](../docs/virtual-threads.md).

@@ -1,0 +1,44 @@
+# Builds once with Gradle on JDK 21 and runs the whole test suite on each supported runtime:
+#   17 - the baseline the library is compiled for (--release 17); virtual-thread tests are skipped
+#   21 - first LTS with virtual threads; the virtual-thread tests fail on any carrier pinning by io.mle code
+#   25 - latest LTS (synchronized no longer pins there, JEP 491)
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (JDK ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['17', '21', '25']
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          # The last one listed becomes JAVA_HOME and runs Gradle; the tests run on the matrix JDK.
+          java-version: |
+            ${{ matrix.java }}
+            21
+      - uses: gradle/actions/setup-gradle@v5
+      # Testcontainers ITs (Kafka, IBM MQ) use the runner's Docker. Solace is skipped: its broker image
+      # needs more shared memory than a hosted runner gives.
+      - run: >-
+          ./gradlew build --continue
+          -PtestJava=${{ matrix.java }}
+          -Porg.gradle.java.installations.fromEnv=JAVA_HOME_${{ matrix.java }}_X64
+          -Dmle.skip.solace=true
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-jdk${{ matrix.java }}
+          path: '*/build/reports/tests/'
