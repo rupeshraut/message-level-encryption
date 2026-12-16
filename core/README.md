@@ -92,3 +92,8 @@ mle:
     # own-jwks: file:/etc/mle/own.jwks.json   # alternative: JWKS files
     # key-store.location / trust-store.location # alternative: PKCS12/JKS
 ```
+
+## Java 17 and virtual threads
+
+Compiled for Java 17; on Java 21+ a `PayloadProtector` (and the Vault key provider) can be shared by any
+number of virtual threads without pinning carriers. See [virtual threads](../docs/virtual-threads.md).

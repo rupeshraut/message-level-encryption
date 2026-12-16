@@ -14,8 +14,11 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.mle.core.MleException;
 import io.mle.core.PayloadProtector;
+import io.mle.testing.VirtualThreads;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -26,6 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
 /** Runs against a fake Vault HTTP server built on the JDK HttpServer. */
@@ -38,6 +42,7 @@ class VaultKeyProviderTest {
     private final AtomicInteger reads = new AtomicInteger();
     private final AtomicInteger logins = new AtomicInteger();
     private volatile int forcedStatus;
+    private volatile long loginDelayMs;
 
     @BeforeEach
     void startFakeVault() throws IOException {
@@ -62,6 +67,13 @@ class VaultKeyProviderTest {
         }
         if (path.equals("/v1/auth/approle/login")) {
             logins.incrementAndGet();
+            if (loginDelayMs > 0) {
+                try {
+                    Thread.sleep(loginDelayMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             String body = new String(ex.getRequestBody().readAllBytes(), UTF_8);
             boolean ok = body.contains("\"role_id\":\"role-1\"") && body.contains("\"secret_id\":\"s3cret\"");
             respond(ex, ok ? 200 : 400, ok ? "{\"auth\":{\"client_token\":\"approle-token\",\"lease_duration\":3600}}" : "{}");
@@ -129,6 +141,25 @@ class VaultKeyProviderTest {
 
         assertThat(logins).hasValue(1);
         assertThat(lastHeaders).containsEntry("token", "approle-token");
+    }
+
+    @Test
+    void slowAppRoleLoginOnVirtualThreadsLogsInOnceWithoutPinning() throws Exception {
+        Assumptions.assumeTrue(VirtualThreads.available(), "virtual threads need Java 21+");
+        putLoopback("mle/app", keys("1"), true);
+        loginDelayMs = 300;
+        VaultClient client = new VaultClient(HttpClient.newHttpClient(), URI.create(address), null,
+                VaultAuth.appRole("role-1", "s3cret"), Duration.ofSeconds(10), Clock.systemUTC());
+
+        // 100 virtual threads need a token at once: one logs in (a blocking HTTP call), the rest wait
+        // on the lock. With a synchronized login, Java 21-23 pins the carrier during the HTTP call
+        // and blocks every other caller on the monitor.
+        List<String> pinned = VirtualThreads.runAndReportPinning(() -> VirtualThreads.runConcurrently(100,
+                () -> client.readSecret("secret", "mle/app", 2)));
+
+        assertThat(pinned).isEmpty();
+        assertThat(logins).hasValue(1);
+        assertThat(reads).hasValue(100);
     }
 
     @Test

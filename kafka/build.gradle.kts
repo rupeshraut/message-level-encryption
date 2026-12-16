@@ -12,6 +12,7 @@ dependencies {
     compileOnly("org.springframework.kafka:spring-kafka")
     compileOnly("org.springframework.boot:spring-boot-autoconfigure")
 
+    testImplementation(testFixtures(project(":core")))
     testImplementation(platform(libs.spring.boot.dependencies))
     testImplementation("org.apache.kafka:kafka-clients")
     testImplementation("org.springframework.kafka:spring-kafka")
