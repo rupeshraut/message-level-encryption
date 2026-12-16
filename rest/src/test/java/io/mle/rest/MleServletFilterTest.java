@@ -118,23 +118,43 @@ class MleServletFilterTest {
     }
 
     @Test
-    void coreSwitchOffPassesThrough() throws Exception {
+    void coreSwitchOffStillRejectsClearBodiesUnderRequired() throws Exception {
         keys.enabled.set(false);
         var req = new MockHttpServletRequest("POST", "/payments");
         req.setContentType("application/json");
         req.setContent("{}".getBytes());
         var res = run(new MleServletFilter(keys.server, MleRestSettings.defaults()), req);
-        assertThat(res.getStatus()).isEqualTo(200);
-        assertThat(res.getContentType()).isEqualTo("application/json");
+        assertThat(res.getStatus()).isEqualTo(400);
     }
 
     @Test
-    void restSwitchOffPassesThrough() throws Exception {
+    void restSwitchOffStillRejectsClearBodiesUnderRequired() throws Exception {
         var req = new MockHttpServletRequest("POST", "/payments");
         req.setContentType("application/json");
         req.setContent("{}".getBytes());
         var res = run(new MleServletFilter(keys.server, MleRestSettings.builder().enabled(false).build()), req);
+        assertThat(res.getStatus()).isEqualTo(400);
+    }
+
+    @Test
+    void switchOffWithOptionalPolicyPassesClearAndAnswersInClear() throws Exception {
+        TestProtectors optional = new TestProtectors(InboundPolicy.OPTIONAL);
+        optional.enabled.set(false);
+        var req = new MockHttpServletRequest("POST", "/payments");
+        req.setContentType("application/json");
+        req.setContent("{}".getBytes());
+        var res = run(new MleServletFilter(optional.server, MleRestSettings.defaults()), req);
         assertThat(res.getStatus()).isEqualTo(200);
+        assertThat(res.getContentAsString()).doesNotContain("encData");
+    }
+
+    @Test
+    void protectedRequestIsStillVerifiedWhenSwitchedOff() throws Exception {
+        MockHttpServletRequest req = protectedRequest("{\"amount\":5}");
+        keys.enabled.set(false);
+        var res = run(new MleServletFilter(keys.server, MleRestSettings.defaults()), req);
+        assertThat(res.getStatus()).isEqualTo(200);
+        assertThat(res.getContentAsString()).doesNotContain("encData");
     }
 
     @Test

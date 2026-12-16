@@ -99,8 +99,9 @@ public final class Route {
     }
 
     /**
-     * Per-route switch, on top of the global one. When false, outbound payloads go out in clear and
-     * clear inbound payloads are accepted; protected inbound payloads are still decrypted.
+     * Per-route switch, on top of the global one. When false, outbound payloads go out in clear.
+     * Inbound is unchanged: protected payloads are verified and clear ones are rejected unless the
+     * route's (or the global) inbound policy is OPTIONAL.
      */
     public Route enabled(boolean enabled) {
         return new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxMessageAge, detectDuplicates, duplicateMarking);

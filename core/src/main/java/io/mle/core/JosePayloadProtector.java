@@ -44,7 +44,6 @@ import java.util.LinkedHashMap;
 import java.util.UUID;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import org.slf4j.Logger;
@@ -134,11 +133,10 @@ final class JosePayloadProtector implements PayloadProtector {
 
     @Override
     public InboundPolicy inboundPolicy(Destination destination) {
-        Optional<Route> route = routes.resolve(destination);
-        if (route.isPresent() && !route.get().isEnabled()) {
-            return InboundPolicy.OPTIONAL; // a switched-off route accepts clear payloads
-        }
-        return route.map(Route::inboundPolicyOverride).orElse(inboundPolicy);
+        // The on/off switches only control outbound protection. Accepting clear payloads always needs
+        // an explicit OPTIONAL policy, so flipping a switch never turns off inbound authentication.
+        InboundPolicy override = routes.resolve(destination).map(Route::inboundPolicyOverride).orElse(null);
+        return override != null ? override : inboundPolicy;
     }
 
     @Override
@@ -148,13 +146,7 @@ final class JosePayloadProtector implements PayloadProtector {
 
     @Override
     public UnprotectedPayload unprotectWithHeaders(Destination destination, String jose) {
-        Optional<Route> route = routes.resolve(destination);
-        UnprotectedPayload result = unprotect(jose, route.orElse(null));
-        if (route.isPresent() && !route.get().accepts(result.signerKeyId())) {
-            throw new MleException(Reason.SENDER_NOT_ALLOWED, "Signer '" + result.signerKeyId()
-                    + "' is not allowed on " + destination + " (accepts " + route.get().acceptFromPatterns() + ")");
-        }
-        return result;
+        return unprotect(jose, routes.resolve(destination).orElse(null), destination);
     }
 
     @Override
@@ -258,10 +250,10 @@ final class JosePayloadProtector implements PayloadProtector {
 
     @Override
     public UnprotectedPayload unprotectWithHeaders(String jose) {
-        return unprotect(jose, null);
+        return unprotect(jose, null, null);
     }
 
-    private UnprotectedPayload unprotect(String jose, Route route) {
+    private UnprotectedPayload unprotect(String jose, Route route, Destination destination) {
         if (jose == null || jose.isBlank()) {
             throw new MleException(Reason.MALFORMED, "Empty JOSE input");
         }
@@ -271,13 +263,13 @@ final class JosePayloadProtector implements PayloadProtector {
             return switch (mode) {
                 case SIGN_ONLY -> {
                     expectParts(dots, 2, "JWS");
-                    yield checkFreshness(verify(compact, false), route);
+                    yield checkFreshness(checkSender(verify(compact, false), route, destination), route, destination);
                 }
                 case ENCRYPT_ONLY -> {
                     expectParts(dots, 4, "JWE");
                     JWEObject jwe = decrypt(compact);
-                    yield checkFreshness(new UnprotectedPayload(jwe.getPayload().toBytes(),
-                            jwe.getHeader().getCustomParams(), null, false, true), route);
+                    yield checkFreshness(checkSender(new UnprotectedPayload(jwe.getPayload().toBytes(),
+                            jwe.getHeader().getCustomParams(), null, false, true), route, destination), route, destination);
                 }
                 case SIGN_THEN_ENCRYPT -> {
                     expectParts(dots, 4, "JWE");
@@ -286,7 +278,7 @@ final class JosePayloadProtector implements PayloadProtector {
                     if (countDots(inner) != 2) {
                         throw new MleException(Reason.MALFORMED, "Decrypted content is not a signed JWS");
                     }
-                    yield checkFreshness(verify(inner, true), route);
+                    yield checkFreshness(checkSender(verify(inner, true), route, destination), route, destination);
                 }
             };
         } catch (MleException e) {
@@ -351,11 +343,20 @@ final class JosePayloadProtector implements PayloadProtector {
         return crypto.size();
     }
 
+    /** Sender allow-list, checked before the replay store is touched so rejected senders use no entries. */
+    private static UnprotectedPayload checkSender(UnprotectedPayload result, Route route, Destination destination) {
+        if (route != null && !route.accepts(result.signerKeyId())) {
+            throw new MleException(Reason.SENDER_NOT_ALLOWED, "Signer '" + result.signerKeyId()
+                    + "' is not allowed on " + destination + " (accepts " + route.acceptFromPatterns() + ")");
+        }
+        return result;
+    }
+
     /**
      * Checks iat against the age window and jti against the replay cache, with the route's overrides.
      * Runs only after signature/decryption checks.
      */
-    private UnprotectedPayload checkFreshness(UnprotectedPayload result, Route route) {
+    private UnprotectedPayload checkFreshness(UnprotectedPayload result, Route route, Destination destination) {
         Duration age = maxAge;
         boolean duplicates = detectDuplicates;
         DuplicateMarking marking = duplicateMarking;
@@ -396,6 +397,11 @@ final class JosePayloadProtector implements PayloadProtector {
             }
             // Without an age window, ids are kept for the retention period (default 7 days).
             Instant keepUntil = expiresAt != null ? expiresAt : now.plus(duplicateRetention);
+            if (marking == DuplicateMarking.AUTO) {
+                boolean broker = destination != null && destination.kind() != Destination.Kind.HTTP_PATH
+                        && destination.kind() != Destination.Kind.HTTP_URL;
+                marking = broker && replayCache.supportsLookup() ? DuplicateMarking.AFTER_PROCESSING : DuplicateMarking.ON_RECEIVE;
+            }
             if (marking == DuplicateMarking.AFTER_PROCESSING) {
                 // Check only; the id is recorded by confirmProcessed once the listener succeeded.
                 if (replayCache.isSeen(id)) {

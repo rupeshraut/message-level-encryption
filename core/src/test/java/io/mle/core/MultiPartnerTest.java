@@ -102,10 +102,12 @@ class MultiPartnerTest {
     @Test
     void routeSwitchAndPolicy() {
         assertThat(hub.isEnabled(Destination.kafkaTopic("audit.events"))).isFalse();
-        assertThat(hub.inboundPolicy(Destination.kafkaTopic("audit.events"))).isEqualTo(InboundPolicy.OPTIONAL);
+        // Switching a route off only stops outbound protection; clear inbound payloads stay rejected.
+        assertThat(hub.inboundPolicy(Destination.kafkaTopic("audit.events"))).isEqualTo(InboundPolicy.REQUIRED);
         assertThat(hub.isEnabled(PAY_REQ)).isTrue();
         assertThat(hub.inboundPolicy(PAY_REQ)).isEqualTo(InboundPolicy.REQUIRED);
-        assertThat(hub.acceptInbound(Destination.kafkaTopic("audit.events"), "plain").payload()).isEqualTo("plain".getBytes(UTF_8));
+        assertThatThrownBy(() -> hub.acceptInbound(Destination.kafkaTopic("audit.events"), "plain"))
+                .isInstanceOf(MleException.class).extracting("reason").isEqualTo(Reason.UNPROTECTED_PAYLOAD);
         assertThatThrownBy(() -> hub.acceptInbound(PAY_RES, "plain"))
                 .isInstanceOf(MleException.class).extracting("reason").isEqualTo(Reason.UNPROTECTED_PAYLOAD);
     }

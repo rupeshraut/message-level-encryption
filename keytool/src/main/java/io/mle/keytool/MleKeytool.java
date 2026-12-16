@@ -298,10 +298,9 @@ public final class MleKeytool {
             KeyStore ks = KeyStore.getInstance("PKCS12");
             ks.load(null, null);
             ks.setKeyEntry(alias, key, password, chain.toArray(new Certificate[0]));
-            try (var os = Files.newOutputStream(file)) {
+            try (var os = Files.newOutputStream(createPrivate(file))) {
                 ks.store(os, password);
             }
-            restrict(file);
         } catch (Exception e) {
             throw new IllegalStateException("Cannot write " + file + ": " + e.getMessage(), e);
         }
@@ -343,19 +342,31 @@ public final class MleKeytool {
             if (file.getParent() != null) {
                 Files.createDirectories(file.getParent());
             }
-            Files.writeString(file, content);
             if (secret) {
-                restrict(file);
+                Files.writeString(createPrivate(file), content);
+            } else {
+                Files.writeString(file, content);
             }
         } catch (IOException e) {
             throw new IllegalStateException("Cannot write " + file + ": " + e.getMessage(), e);
         }
     }
 
-    private static void restrict(Path file) throws IOException {
-        if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
-            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
+    /**
+     * Creates (or truncates) {@code file} so that it is owner-only from the first byte: a new file is
+     * created with mode 0600, an existing one is switched to 0600 before anything is written to it.
+     */
+    private static Path createPrivate(Path file) throws IOException {
+        if (!FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+            return file;
         }
+        var ownerOnly = PosixFilePermissions.fromString("rw-------");
+        if (Files.exists(file)) {
+            Files.setPosixFilePermissions(file, ownerOnly);
+        } else {
+            Files.createFile(file, PosixFilePermissions.asFileAttribute(ownerOnly));
+        }
+        return file;
     }
 
     private static String read(Path file) {
@@ -366,7 +377,10 @@ public final class MleKeytool {
         }
     }
 
-    private static char[] password(Map<String, String> o) {
+    private char[] password(Map<String, String> o) {
+        if (o.containsKey("password")) {
+            err.println("warning: --password is visible in the process list and shell history; prefer MLE_P12_PASSWORD");
+        }
         String pw = o.containsKey("password") ? o.get("password") : System.getenv("MLE_P12_PASSWORD");
         if (pw == null || pw.isEmpty()) {
             throw new IllegalArgumentException("PKCS12 needs --password or the MLE_P12_PASSWORD environment variable");

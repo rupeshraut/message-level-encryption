@@ -43,7 +43,8 @@ class MleReplayStoreAutoConfigurationTest {
                     "mle.routes[0].max-message-age=7d",
                     "mle.routes[0].detect-duplicates=true",
                     "mle.routes[1].match.kafka-topic=orders-dlt",
-                    "mle.routes[1].max-message-age=0");
+                    "mle.routes[1].max-message-age=0",
+                    "mle.routes[1].detect-duplicates=false"); // DLT reprocessing re-reads the same ids
 
     @Test
     void perRouteAgeAndDuplicatesWithInMemoryDefault() {
@@ -52,7 +53,7 @@ class MleReplayStoreAutoConfigurationTest {
             PayloadProtector p = ctx.getBean(PayloadProtector.class);
             assertThatThrownBy(() -> p.unprotectWithHeaders(Destination.httpPath("/x"), HOUR_OLD))
                     .isInstanceOf(MleException.class).extracting("reason").isEqualTo(MleException.Reason.EXPIRED);
-            p.unprotectWithHeaders(Destination.kafkaTopic("orders.events"), HOUR_OLD);
+            p.confirmProcessed(p.unprotectWithHeaders(Destination.kafkaTopic("orders.events"), HOUR_OLD).pendingMark()); // as the Kafka listener does
             assertThatThrownBy(() -> p.unprotectWithHeaders(Destination.kafkaTopic("orders.events"), HOUR_OLD))
                     .isInstanceOf(MleException.class).extracting("reason").isEqualTo(MleException.Reason.REPLAYED);
             p.unprotectWithHeaders(Destination.kafkaTopic("orders-dlt"), HOUR_OLD);
@@ -70,7 +71,7 @@ class MleReplayStoreAutoConfigurationTest {
                     assertThat(ctx).hasNotFailed();
                     assertThat(ctx.getBean(ReplayCache.class)).isInstanceOf(JdbcReplayCache.class);
                     PayloadProtector p = ctx.getBean(PayloadProtector.class);
-                    p.unprotectWithHeaders(Destination.kafkaTopic("orders.a"), HOUR_OLD);
+                    p.confirmProcessed(p.unprotectWithHeaders(Destination.kafkaTopic("orders.a"), HOUR_OLD).pendingMark()); // as the Kafka listener does
                     assertThatThrownBy(() -> p.unprotectWithHeaders(Destination.kafkaTopic("orders.a"), HOUR_OLD))
                             .isInstanceOf(MleException.class);
                 });
@@ -91,7 +92,7 @@ class MleReplayStoreAutoConfigurationTest {
                     assertThat(ctx).hasNotFailed();
                     assertThat(ctx.getBean(ReplayCache.class)).isInstanceOf(SetIfAbsentReplayCache.class);
                     PayloadProtector p = ctx.getBean(PayloadProtector.class);
-                    p.unprotectWithHeaders(Destination.kafkaTopic("orders.a"), HOUR_OLD);
+                    p.confirmProcessed(p.unprotectWithHeaders(Destination.kafkaTopic("orders.a"), HOUR_OLD).pendingMark()); // as the Kafka listener does
                     assertThatThrownBy(() -> p.unprotectWithHeaders(Destination.kafkaTopic("orders.a"), HOUR_OLD))
                             .isInstanceOf(MleException.class);
                     assertThat(keys).hasSize(1);
@@ -120,6 +121,7 @@ class MleReplayStoreAutoConfigurationTest {
         return new StringRedisTemplate() {
             @Override public ValueOperations<String, String> opsForValue() { return ops; }
             @Override public void afterPropertiesSet() { }
+            @Override public Boolean hasKey(String key) { return keys.containsKey(key); }
         };
     }
 }

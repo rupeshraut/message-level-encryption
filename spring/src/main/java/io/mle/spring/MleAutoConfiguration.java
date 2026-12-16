@@ -116,6 +116,19 @@ public class MleAutoConfiguration {
                     .duplicateRetention(replay.getDuplicateRetention())
                     .duplicateMarking(replay.getDuplicateMarking());
         }
+        MleProperties.AllowedAlgorithms allowed = properties.getAllowedAlgorithms();
+        if (!allowed.getJws().isEmpty()) {
+            builder.allowedJwsAlgorithms(allowed.getJws().stream().map(a -> JWSAlgorithm.parse(a.trim()))
+                    .collect(java.util.stream.Collectors.toSet()));
+        }
+        if (!allowed.getJwe().isEmpty()) {
+            builder.allowedJweAlgorithms(allowed.getJwe().stream().map(a -> JWEAlgorithm.parse(a.trim()))
+                    .collect(java.util.stream.Collectors.toSet()));
+        }
+        if (!allowed.getEnc().isEmpty()) {
+            builder.allowedEncryptionMethods(allowed.getEnc().stream().map(a -> EncryptionMethod.parse(a.trim()))
+                    .collect(java.util.stream.Collectors.toSet()));
+        }
         if (hasText(properties.getJwsAlgorithm())) {
             builder.jwsAlgorithm(JWSAlgorithm.parse(properties.getJwsAlgorithm()));
         }
@@ -228,6 +241,8 @@ public class MleAutoConfiguration {
                     .ownKeysField(v.getOwnKeysField())
                     .peerKeysField(v.getPeerKeysField())
                     .refreshInterval(v.getRefreshInterval())
+                    .maxStaleness(v.getMaxStaleness())
+                    .allowInsecure(v.isAllowInsecure())
                     .signingKeyId(keys.getSigningKeyId())
                     .encryptionKeyId(keys.getEncryptionKeyId())
                     .build();

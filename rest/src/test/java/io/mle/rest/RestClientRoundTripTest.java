@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Spring client interceptor talking to the servlet filter, with the HTTP hop done in memory. */
 class RestClientRoundTripTest {
@@ -86,12 +87,40 @@ class RestClientRoundTripTest {
         assertThat(reply).isEqualTo(Map.of("id", 1));
     }
 
+    /** A gateway that answers in clear itself, as an attacker on the path could. */
+    private static ClientHttpRequestFactory answersInClear(HttpStatus status) {
+        return (uri, method) -> new MockClientHttpRequest(method, uri) {
+            @Override protected ClientHttpResponse executeInternal() {
+                return new MockClientHttpResponse("{\"approved\":true}".getBytes(), status);
+            }
+        };
+    }
+
     @Test
-    void switchedOffSendsPlainBody() {
+    void clearSuccessResponseToAProtectedCallIsRejected() {
+        RestClient client = RestClient.builder().requestFactory(answersInClear(HttpStatus.OK))
+                .requestInterceptor(interceptor).build();
+        assertThatThrownBy(() -> client.post().uri("http://bank/payments").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("amount", 10)).retrieve().body(Map.class))
+                .isInstanceOf(io.mle.core.MleException.class).hasMessageContaining("Unprotected 200");
+    }
+
+    @Test
+    void clearErrorResponseFromAGatewayStaysReadable() {
+        RestClient client = RestClient.builder().requestFactory(answersInClear(HttpStatus.BAD_GATEWAY))
+                .requestInterceptor(interceptor).build();
+        assertThatThrownBy(() -> client.post().uri("http://bank/payments").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("amount", 10)).retrieve().body(Map.class))
+                .isInstanceOf(org.springframework.web.client.HttpServerErrorException.BadGateway.class);
+    }
+
+    @Test
+    void switchedOffSendsPlainBodyWhichARequiredServerRejects() {
         keys.enabled.set(false); // core switch shared by both sides here
         RestClient client = RestClient.builder().requestFactory(inMemory).requestInterceptor(interceptor).build();
-        client.post().uri("http://bank/payments").contentType(MediaType.APPLICATION_JSON)
-                .body(Map.of("amount", 10)).retrieve().toBodilessEntity();
+        assertThatThrownBy(() -> client.post().uri("http://bank/payments").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("amount", 10)).retrieve().toBodilessEntity())
+                .isInstanceOf(org.springframework.web.client.HttpClientErrorException.BadRequest.class);
         assertThat(onTheWire.get()).contains("amount");
     }
 }

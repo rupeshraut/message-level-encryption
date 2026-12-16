@@ -19,9 +19,10 @@ import java.util.regex.Pattern;
  * single entry point that the REST, MQ and Kafka interceptors use. It has no framework
  * dependencies; build one with {@link #builder()}. Instances are immutable and thread-safe.
  *
- * <p>Enable/disable: {@link #isEnabled()} is the global switch. {@code protect} and
- * {@code unprotect} always do the work when called directly; interceptors must check
- * {@code isEnabled()} first and pass payloads through untouched when it returns false.
+ * <p>Enable/disable: {@link #isEnabled()} is the global switch for <em>outbound</em> protection.
+ * Interceptors send payloads in clear when it returns false. Inbound, they keep verifying protected
+ * payloads and reject clear ones unless the {@link InboundPolicy} is OPTIONAL, so a switched-off
+ * receiver never silently stops authenticating its senders.
  */
 public interface PayloadProtector {
 
@@ -88,7 +89,10 @@ public interface PayloadProtector {
         return isEnabled();
     }
 
-    /** The route's inbound policy for {@code destination}; OPTIONAL when the route is switched off. */
+    /**
+     * The route's inbound policy for {@code destination}, or the global one. Switching a route or the
+     * protector off does not change it: accepting clear payloads always needs an explicit OPTIONAL.
+     */
     default InboundPolicy inboundPolicy(Destination destination) {
         return inboundPolicy();
     }
@@ -244,19 +248,25 @@ public interface PayloadProtector {
             return this;
         }
 
-        /** Signature algorithms accepted inbound. Defaults exclude {@code none}. */
+        /**
+         * Signature algorithms accepted inbound. Defaults to the asymmetric ones (PS*, RS*, ES*): with an
+         * HMAC key the receiver could forge the sender. Add HS256/384/512 explicitly if a partner needs them.
+         */
         public Builder allowedJwsAlgorithms(Set<JWSAlgorithm> algs) {
             this.allowedJwsAlgorithms = Set.copyOf(algs);
             return this;
         }
 
-        /** Key management algorithms accepted inbound. Defaults exclude RSA1_5 and RSA-OAEP (SHA-1). */
+        /**
+         * Key management algorithms accepted inbound. Defaults to RSA-OAEP-256/384/512 and ECDH-ES(+A*KW);
+         * RSA1_5, RSA-OAEP (SHA-1), PBES2 and the shared-key ones (A*KW, A*GCMKW, dir) must be added explicitly.
+         */
         public Builder allowedJweAlgorithms(Set<JWEAlgorithm> algs) {
             this.allowedJweAlgorithms = Set.copyOf(algs);
             return this;
         }
 
-        /** Content encryption methods accepted inbound. */
+        /** Content encryption methods accepted inbound. Defaults to A128GCM, A192GCM and A256GCM. */
         public Builder allowedEncryptionMethods(Set<EncryptionMethod> encs) {
             this.allowedEncryptionMethods = Set.copyOf(encs);
             return this;

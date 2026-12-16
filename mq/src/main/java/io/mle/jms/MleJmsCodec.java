@@ -131,7 +131,8 @@ public final class MleJmsCodec {
             }
             b.reset();
         }
-        if (protector.isEnabled(d) && protector.inboundPolicy(d) == InboundPolicy.REQUIRED && hasBody(m)) {
+        // The switches only control outbound protection: clear bodies need an explicit OPTIONAL policy.
+        if (protector.inboundPolicy(d) == InboundPolicy.REQUIRED && hasBody(m)) {
             throw new JMSException("Unprotected message " + m.getJMSMessageID()
                     + " rejected (inbound policy REQUIRED)");
         }

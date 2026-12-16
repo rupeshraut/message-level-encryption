@@ -53,15 +53,14 @@ public class MleServletFilter implements Filter {
     public void doFilter(ServletRequest req, ServletResponse res, FilterChain chain)
             throws IOException, ServletException {
         if (!(req instanceof HttpServletRequest request) || !(res instanceof HttpServletResponse response)
-                || !settings.isEnabled() || settings.isExcluded(pathOf(request))) {
+                || settings.isExcluded(pathOf(request))) {
             chain.doFilter(req, res);
             return;
         }
         Destination destination = Destination.httpPath(pathOf(request));
-        if (!protector.isEnabled(destination)) {
-            chain.doFilter(req, res);
-            return;
-        }
+        // The switches only control whether responses are protected. Requests are always checked:
+        // a clear body is accepted only under an explicit OPTIONAL inbound policy.
+        boolean outbound = settings.isEnabled() && protector.isEnabled(destination);
 
         HttpServletRequest downstreamRequest = request;
         boolean protectedRequest = false;
@@ -92,16 +91,18 @@ public class MleServletFilter implements Filter {
             downstreamRequest = new DecryptedRequest(request, body);
         }
 
-        boolean protectResponse = settings.isEncryptResponses()
+        boolean protectResponse = outbound && settings.isEncryptResponses()
                 && (protectedRequest || MleRestSettings.ACCEPT_VALUE.equalsIgnoreCase(
                         request.getHeader(MleRestSettings.ACCEPT_HEADER)));
         if (!protectResponse) {
             chain.doFilter(downstreamRequest, response);
+            confirmProcessed(inbound);
             return;
         }
 
         BufferingResponse buffered = new BufferingResponse(response);
         chain.doFilter(downstreamRequest, buffered);
+        confirmProcessed(inbound);
         byte[] body = buffered.toByteArray();
         if (body.length == 0) {
             response.setContentLength(0);
@@ -112,6 +113,13 @@ public class MleServletFilter implements Filter {
         response.setContentLength(envelope.length);
         response.getOutputStream().write(envelope);
         response.flushBuffer();
+    }
+
+    /** Records the request's message id once the application handled it (AFTER_PROCESSING routes). */
+    private void confirmProcessed(UnprotectedPayload inbound) {
+        if (inbound != null && inbound.pendingMark() != null) {
+            protector.confirmProcessed(inbound.pendingMark());
+        }
     }
 
     /**

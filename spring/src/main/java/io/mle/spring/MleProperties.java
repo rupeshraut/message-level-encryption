@@ -26,7 +26,10 @@ import org.springframework.core.io.Resource;
 @ConfigurationProperties(prefix = "mle")
 public class MleProperties {
 
-    /** Global on/off switch. Interceptors pass payloads through untouched when false. */
+    /**
+     * Global on/off switch for outbound protection. When false, payloads are sent in clear; inbound
+     * payloads are still verified, and clear ones accepted only with inbound-policy=optional.
+     */
     private boolean enabled = true;
 
     /** What outbound payloads become, and what inbound payloads must be. */
@@ -47,6 +50,27 @@ public class MleProperties {
     private final Keys keys = new Keys();
 
     private final Replay replay = new Replay();
+
+    private final AllowedAlgorithms allowedAlgorithms = new AllowedAlgorithms();
+
+    /** Algorithms accepted inbound. Empty lists keep the defaults (asymmetric algorithms, AES-GCM only). */
+    public AllowedAlgorithms getAllowedAlgorithms() { return allowedAlgorithms; }
+
+    public static class AllowedAlgorithms {
+        /** JWS algorithms, e.g. PS256, ES256. Default: PS*, RS*, ES*. Add HS256 only for shared-key partners. */
+        private java.util.List<String> jws = new java.util.ArrayList<>();
+        /** JWE key management algorithms. Default: RSA-OAEP-256/384/512, ECDH-ES(+A128/192/256KW). */
+        private java.util.List<String> jwe = new java.util.ArrayList<>();
+        /** JWE content encryption methods. Default: A128GCM, A192GCM, A256GCM. */
+        private java.util.List<String> enc = new java.util.ArrayList<>();
+
+        public java.util.List<String> getJws() { return jws; }
+        public void setJws(java.util.List<String> jws) { this.jws = jws; }
+        public java.util.List<String> getJwe() { return jwe; }
+        public void setJwe(java.util.List<String> jwe) { this.jwe = jwe; }
+        public java.util.List<String> getEnc() { return enc; }
+        public void setEnc(java.util.List<String> enc) { this.enc = enc; }
+    }
 
     /**
      * Per-destination routes, first match wins: which partner key outbound payloads are encrypted to,
@@ -180,9 +204,11 @@ public class MleProperties {
 
         /**
          * Reject a message id (jti) seen before. Uses the app's ReplayCache bean, or an in-memory
-         * cache for a single instance. Off by default: broker redelivery (Kafka/MQ) would be rejected.
+         * cache for a single instance; use store=jdbc or redis when several instances share traffic.
+         * On by default. Ids are recorded after processing (see duplicate-marking), so a broker
+         * redelivery after a crash is still accepted.
          */
-        private boolean detectDuplicates = false;
+        private boolean detectDuplicates = true;
 
         /**
          * How long message ids are kept where no age window applies (a route with max-message-age 0).
@@ -196,8 +222,11 @@ public class MleProperties {
          */
         private Store store = Store.IN_MEMORY;
 
-        /** When message ids are recorded where a route does not say: on-receive or after-processing. */
-        private io.mle.core.DuplicateMarking duplicateMarking = io.mle.core.DuplicateMarking.ON_RECEIVE;
+        /**
+         * When message ids are recorded where a route does not say: on-receive, after-processing, or auto
+         * (after-processing on Kafka and JMS, on-receive for REST and direct calls).
+         */
+        private io.mle.core.DuplicateMarking duplicateMarking = io.mle.core.DuplicateMarking.AUTO;
 
         public io.mle.core.DuplicateMarking getDuplicateMarking() { return duplicateMarking; }
         public void setDuplicateMarking(io.mle.core.DuplicateMarking duplicateMarking) { this.duplicateMarking = duplicateMarking; }
@@ -407,6 +436,17 @@ public class MleProperties {
 
         /** How often keys are re-read from Vault. */
         private java.time.Duration refreshInterval = java.time.Duration.ofMinutes(5);
+
+        /** How long the last keys are used while Vault is unreachable; then key lookups fail closed. */
+        private java.time.Duration maxStaleness = java.time.Duration.ofHours(24);
+
+        /** Allow an http:// Vault address (local development only; the token travels in clear). */
+        private boolean allowInsecure;
+
+        public java.time.Duration getMaxStaleness() { return maxStaleness; }
+        public void setMaxStaleness(java.time.Duration maxStaleness) { this.maxStaleness = maxStaleness; }
+        public boolean isAllowInsecure() { return allowInsecure; }
+        public void setAllowInsecure(boolean allowInsecure) { this.allowInsecure = allowInsecure; }
 
         public String getAddress() { return address; }
         public void setAddress(String address) { this.address = address; }

@@ -27,7 +27,7 @@ class MultiPartnerSerdeTest {
             .route(Route.kafkaTopic("payments.request").encryptTo("payments-enc-t1"))
             .route(Route.kafkaTopic("payments.response").acceptFrom("payments-sig-*"))
             .route(Route.kafkaTopic("ledger.*").encryptTo("ledger-enc-t1").acceptFrom("ledger-sig-*"))
-            .route(Route.kafkaTopic("audit.**").enabled(false))
+            .route(Route.kafkaTopic("audit.**").enabled(false).inboundPolicy(io.mle.core.InboundPolicy.OPTIONAL))
             .build()).build();
     final PayloadProtector payments = PayloadProtector.builder().keyProvider(NET.get("payments")).build();
     final PayloadProtector ledger = PayloadProtector.builder().keyProvider(NET.get("ledger")).build();
@@ -63,7 +63,7 @@ class MultiPartnerSerdeTest {
     }
 
     @Test
-    void switchedOffTopicGoesInClearAndAcceptsClear() {
+    void switchedOffOptionalTopicGoesInClearAndAcceptsClear() {
         RecordHeaders h = new RecordHeaders();
         byte[] wire = hubOut.serialize("audit.events", h, "clear");
         assertThat(new String(wire, StandardCharsets.UTF_8)).isEqualTo("clear");

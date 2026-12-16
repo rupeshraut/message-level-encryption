@@ -20,8 +20,8 @@ import org.apache.kafka.common.serialization.Deserializer;
  * <ul>
  *   <li>Marked (header) or JOSE-shaped values are always unprotected, even when protection is
  *       switched off, so a switch-off never leaves consumers with unreadable records.</li>
- *   <li>Unprotected values are rejected when the protector's {@link InboundPolicy} is REQUIRED and
- *       protection is on; with OPTIONAL they pass through (useful during rollout).</li>
+ *   <li>Unprotected values are rejected when the protector's {@link InboundPolicy} is REQUIRED,
+ *       whether or not protection is switched on; with OPTIONAL they pass through (useful during rollout).</li>
  *   <li>Per topic, the protector's routes can restrict which partner signing keys are accepted
  *       ({@code payments.response} only from {@code payments-sig-*}), override the inbound policy, or
  *       switch the topic off.</li>
@@ -107,8 +107,8 @@ public class MleDeserializer<T> implements Deserializer<T> {
                 throw new SerializationException("Cannot verify/decrypt record from topic " + topic, e);
             }
         }
-        boolean on = enabled && protector.isEnabled(destination);
-        if (on && protector.inboundPolicy(destination) == InboundPolicy.REQUIRED) {
+        // The switches only control outbound protection: clear records need an explicit OPTIONAL policy.
+        if (protector.inboundPolicy(destination) == InboundPolicy.REQUIRED) {
             throw new SerializationException("Unprotected record rejected on topic " + topic
                     + " (inbound policy REQUIRED)");
         }

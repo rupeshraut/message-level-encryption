@@ -17,5 +17,13 @@ public enum DuplicateMarking {
      * on Kafka one partition has one consumer, which makes that rare. Needs a ReplayCache that supports
      * {@link ReplayCache#isSeen}.
      */
-    AFTER_PROCESSING
+    AFTER_PROCESSING,
+
+    /**
+     * AFTER_PROCESSING for Kafka topics and JMS queues and topics (their integrations record the id once
+     * the listener succeeded), ON_RECEIVE for everything else, including direct {@code unprotect} calls.
+     * Falls back to ON_RECEIVE when the ReplayCache cannot look ids up. The Spring default. With a plain
+     * Kafka consumer, call {@code MleKafkaReplay.confirmProcessed} after handling each record.
+     */
+    AUTO
 }

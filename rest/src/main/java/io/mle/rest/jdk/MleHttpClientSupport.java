@@ -66,7 +66,19 @@ public final class MleHttpClientSupport {
     }
 
     private HttpResponse.BodyHandler<byte[]> bodyHandler(Destination d) {
-        return info -> HttpResponse.BodySubscribers.mapping(HttpResponse.BodySubscribers.ofByteArray(),
-                raw -> settings.envelope().unwrap(raw).map(j -> protector.unprotectWithHeaders(d, j).payload()).orElse(raw));
+        return info -> HttpResponse.BodySubscribers.mapping(HttpResponse.BodySubscribers.ofByteArray(), raw -> {
+            java.util.Optional<String> jose = settings.envelope().unwrap(raw);
+            if (jose.isPresent()) {
+                return protector.unprotectWithHeaders(d, jose.get()).payload();
+            }
+            // A successful answer must be protected while protection is on and inbound policy is REQUIRED;
+            // error responses (gateways) stay readable.
+            if (active(d) && raw.length > 0 && info.statusCode() / 100 == 2
+                    && protector.inboundPolicy(d) == io.mle.core.InboundPolicy.REQUIRED) {
+                throw new io.mle.core.MleException(io.mle.core.MleException.Reason.UNPROTECTED_PAYLOAD,
+                        "Unprotected " + info.statusCode() + " response");
+            }
+            return raw;
+        });
     }
 }

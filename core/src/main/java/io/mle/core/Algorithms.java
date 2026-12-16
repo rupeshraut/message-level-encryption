@@ -17,19 +17,20 @@ final class Algorithms {
     static final Set<JWSAlgorithm> DEFAULT_ALLOWED_JWS = Set.of(
             JWSAlgorithm.PS256, JWSAlgorithm.PS384, JWSAlgorithm.PS512,
             JWSAlgorithm.RS256, JWSAlgorithm.RS384, JWSAlgorithm.RS512,
-            JWSAlgorithm.ES256, JWSAlgorithm.ES384, JWSAlgorithm.ES512,
-            JWSAlgorithm.HS256, JWSAlgorithm.HS384, JWSAlgorithm.HS512);
+            JWSAlgorithm.ES256, JWSAlgorithm.ES384, JWSAlgorithm.ES512);
 
     static final Set<JWEAlgorithm> DEFAULT_ALLOWED_JWE = Set.of(
             JWEAlgorithm.RSA_OAEP_256, JWEAlgorithm.RSA_OAEP_384, JWEAlgorithm.RSA_OAEP_512,
-            JWEAlgorithm.ECDH_ES, JWEAlgorithm.ECDH_ES_A128KW, JWEAlgorithm.ECDH_ES_A192KW, JWEAlgorithm.ECDH_ES_A256KW,
+            JWEAlgorithm.ECDH_ES, JWEAlgorithm.ECDH_ES_A128KW, JWEAlgorithm.ECDH_ES_A192KW, JWEAlgorithm.ECDH_ES_A256KW);
+
+    /** Shared-key algorithms, accepted only when configured explicitly. Used for outbound defaults of oct keys. */
+    static final Set<JWEAlgorithm> SYMMETRIC_JWE = Set.of(
             JWEAlgorithm.A128KW, JWEAlgorithm.A192KW, JWEAlgorithm.A256KW,
             JWEAlgorithm.A128GCMKW, JWEAlgorithm.A192GCMKW, JWEAlgorithm.A256GCMKW,
             JWEAlgorithm.DIR);
 
     static final Set<EncryptionMethod> DEFAULT_ALLOWED_ENC = Set.of(
-            EncryptionMethod.A128GCM, EncryptionMethod.A192GCM, EncryptionMethod.A256GCM,
-            EncryptionMethod.A128CBC_HS256, EncryptionMethod.A192CBC_HS384, EncryptionMethod.A256CBC_HS512);
+            EncryptionMethod.A128GCM, EncryptionMethod.A192GCM, EncryptionMethod.A256GCM);
 
     private Algorithms() {
     }
@@ -60,7 +61,7 @@ final class Algorithms {
     static JWEAlgorithm defaultJweAlgorithm(JWK key) {
         if (key.getAlgorithm() != null) {
             JWEAlgorithm fromKey = JWEAlgorithm.parse(key.getAlgorithm().getName());
-            if (DEFAULT_ALLOWED_JWE.contains(fromKey)) {
+            if (DEFAULT_ALLOWED_JWE.contains(fromKey) || SYMMETRIC_JWE.contains(fromKey)) {
                 return fromKey;
             }
         }
