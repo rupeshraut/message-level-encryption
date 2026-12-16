@@ -59,6 +59,17 @@ public final class KeyProviders {
      */
     public static JwkSetKeyProvider fromKeyStore(KeyStore ownKeyStore, char[] keyPassword, KeyStore peerTrustStore,
                                                  String signingAlias, String encryptionAlias) {
+        return fromKeyStore(ownKeyStore, keyPassword, peerTrustStore, signingAlias, encryptionAlias,
+                PeerKeyPolicy.validityOnly());
+    }
+
+    /**
+     * Like {@link #fromKeyStore(KeyStore, char[], KeyStore, String, String)}, with checks partner keys
+     * must pass. The own key store may be a PKCS#11 (HSM) key store, loaded with {@link #loadPkcs11}: the
+     * private keys then stay in the device.
+     */
+    public static JwkSetKeyProvider fromKeyStore(KeyStore ownKeyStore, char[] keyPassword, KeyStore peerTrustStore,
+                                                 String signingAlias, String encryptionAlias, PeerKeyPolicy peerPolicy) {
         try {
             JWKSet own = JWKSet.load(ownKeyStore, name -> keyPassword);
             JWKSet peer = JWKSet.load(peerTrustStore, null).toPublicJWKSet();
@@ -67,6 +78,7 @@ public final class KeyProviders {
                     .peerKeys(peer)
                     .signingKeyId(signingAlias)
                     .encryptionKeyId(encryptionAlias)
+                    .peerKeyPolicy(peerPolicy)
                     .build();
         } catch (KeyStoreException e) {
             throw new IllegalArgumentException("Cannot load keys from key store: " + e.getMessage(), e);

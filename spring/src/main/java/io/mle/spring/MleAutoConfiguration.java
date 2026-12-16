@@ -132,6 +132,9 @@ public class MleAutoConfiguration {
             builder.allowedEncryptionMethods(allowed.getEnc().stream().map(a -> EncryptionMethod.parse(a.trim()))
                     .collect(java.util.stream.Collectors.toSet()));
         }
+        if (properties.getStrictRoutes() != null) {
+            builder.strictRoutes(properties.getStrictRoutes());
+        }
         if (hasText(properties.getJwsAlgorithm())) {
             builder.jwsAlgorithm(JWSAlgorithm.parse(properties.getJwsAlgorithm()));
         }
@@ -196,6 +199,7 @@ public class MleAutoConfiguration {
                     .peerKeys(parse(read(keys.getPeerJwks())))
                     .signingKeyId(keys.getSigningKeyId())
                     .encryptionKeyId(keys.getEncryptionKeyId())
+                    .peerKeyPolicy(peerKeyPolicy(keys))
                     .build();
         }
     }
@@ -212,7 +216,7 @@ public class MleAutoConfiguration {
             MleProperties.Store ts = keys.getTrustStore();
             String keyPassword = hasText(ks.getKeyPassword()) ? ks.getKeyPassword() : ks.getPassword();
             return KeyProviders.fromKeyStore(load(ks), chars(keyPassword), load(ts),
-                    keys.getSigningKeyId(), keys.getEncryptionKeyId());
+                    keys.getSigningKeyId(), keys.getEncryptionKeyId(), peerKeyPolicy(keys));
         }
     }
 
@@ -248,8 +252,24 @@ public class MleAutoConfiguration {
                     .allowInsecure(v.isAllowInsecure())
                     .signingKeyId(keys.getSigningKeyId())
                     .encryptionKeyId(keys.getEncryptionKeyId())
+                    .peerKeyPolicy(peerKeyPolicy(keys))
                     .build();
         }
+    }
+
+    static io.mle.core.key.PeerKeyPolicy peerKeyPolicy(MleProperties.Keys keys) {
+        io.mle.core.key.PeerKeyPolicy.Builder b = io.mle.core.key.PeerKeyPolicy.builder().pins(keys.getPinnedThumbprints());
+        java.util.List<java.security.cert.X509Certificate> anchors = new java.util.ArrayList<>();
+        for (Resource r : keys.getPeerTrustAnchors()) {
+            try (InputStream in = r.getInputStream()) {
+                for (java.security.cert.Certificate c : java.security.cert.CertificateFactory.getInstance("X.509").generateCertificates(in)) {
+                    anchors.add((java.security.cert.X509Certificate) c);
+                }
+            } catch (IOException | java.security.cert.CertificateException e) {
+                throw new IllegalStateException("Cannot read trust anchors from " + r + ": " + e.getMessage(), e);
+            }
+        }
+        return b.trustAnchors(anchors).build();
     }
 
     private static KeyStore load(MleProperties.Store store) {

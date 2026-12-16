@@ -63,6 +63,15 @@ public class MleProperties {
     /** Bind Kafka topics and JMS destinations (dst). Turn off when names differ between sender and receiver. */
     private boolean bindDestination = true;
 
+    /**
+     * Deny by default: reject messages on destinations without a route, or on routes without accept-from.
+     * Unset means on as soon as any route has accept-from, off otherwise.
+     */
+    private Boolean strictRoutes;
+
+    public Boolean getStrictRoutes() { return strictRoutes; }
+    public void setStrictRoutes(Boolean strictRoutes) { this.strictRoutes = strictRoutes; }
+
     public boolean isRequireBinding() { return requireBinding; }
     public void setRequireBinding(boolean requireBinding) { this.requireBinding = requireBinding; }
     public boolean isBindDestination() { return bindDestination; }
@@ -350,6 +359,24 @@ public class MleProperties {
 
     /** Key sources. Set either the two JWKS documents or the key store and trust store. */
     public static class Keys {
+
+        /**
+         * Pinned partner keys: kid to base64url SHA-256 JWK thumbprint (as mle-keytool import prints it).
+         * Kept here, in reviewed config, apart from the keys in Vault. When set, a partner key whose kid is
+         * not pinned or whose thumbprint differs is not trusted.
+         */
+        private java.util.Map<String, String> pinnedThumbprints = new java.util.LinkedHashMap<>();
+
+        /**
+         * PEM files with CA certificates (e.g. the Venafi issuing CA). When set, every partner key needs an
+         * x5c chain that validates to one of them.
+         */
+        private java.util.List<Resource> peerTrustAnchors = new java.util.ArrayList<>();
+
+        public java.util.Map<String, String> getPinnedThumbprints() { return pinnedThumbprints; }
+        public void setPinnedThumbprints(java.util.Map<String, String> pins) { this.pinnedThumbprints = pins; }
+        public java.util.List<Resource> getPeerTrustAnchors() { return peerTrustAnchors; }
+        public void setPeerTrustAnchors(java.util.List<Resource> anchors) { this.peerTrustAnchors = anchors; }
 
         /** JWKS with this application's private keys (signing and decryption). */
         private Resource ownJwks;

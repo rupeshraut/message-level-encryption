@@ -92,6 +92,7 @@ final class JosePayloadProtector implements PayloadProtector {
     private final Routes routes;
     private final boolean requireBinding;
     private final boolean bindDestination;
+    private final boolean strictRoutes;
     private final CryptoCache crypto = new CryptoCache();
 
     JosePayloadProtector(PayloadProtector.Builder b) {
@@ -115,6 +116,8 @@ final class JosePayloadProtector implements PayloadProtector {
         this.routes = b.routes;
         this.requireBinding = b.requireBinding;
         this.bindDestination = b.bindDestination;
+        this.strictRoutes = b.strictRoutes != null ? b.strictRoutes
+                : b.routes.routes().stream().anyMatch(r -> !r.acceptFromPatterns().isEmpty());
     }
 
     @Override
@@ -435,7 +438,17 @@ final class JosePayloadProtector implements PayloadProtector {
     }
 
     /** Sender allow-list, checked before the replay store is touched so rejected senders use no entries. */
-    private static UnprotectedPayload checkSender(UnprotectedPayload result, Route route, Destination destination) {
+    private UnprotectedPayload checkSender(UnprotectedPayload result, Route route, Destination destination) {
+        if (strictRoutes && destination != null) {
+            if (route == null) {
+                throw new MleException(Reason.SENDER_NOT_ALLOWED, "No route for " + destination
+                        + ": with routes configured, unrouted destinations accept no sender");
+            }
+            if (route.acceptFromPatterns().isEmpty()) {
+                throw new MleException(Reason.SENDER_NOT_ALLOWED, route + " has no accept-from list, so it accepts no sender"
+                        + " (use accept-from \"**\" to accept every partner)");
+            }
+        }
         if (route != null && !route.accepts(result.signerKeyId())) {
             throw new MleException(Reason.SENDER_NOT_ALLOWED, "Signer '" + result.signerKeyId()
                     + "' is not allowed on " + destination + " (accepts " + route.acceptFromPatterns() + ")");

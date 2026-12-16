@@ -41,6 +41,7 @@ class MultiPartnerTest {
                 .route(Route.kafkaTopic("ledger.request").encryptTo("ledger-enc-t1"))
                 .route(Route.kafkaTopic("ledger.response").acceptFrom("ledger-sig-*"))
                 .route(Route.kafkaTopic("audit.*").enabled(false))
+                .route(Route.path("/api").acceptFrom("**"))
                 .build();
         hub = PayloadProtector.builder().keyProvider(net.get("hub")).routes(routes).build();
         payments = PayloadProtector.builder().keyProvider(net.get("payments")).build();
@@ -79,9 +80,18 @@ class MultiPartnerTest {
 
         assertThatThrownBy(() -> hub.unprotectWithHeaders(PAY_RES, ledgerOnPayments))
                 .isInstanceOf(MleException.class).extracting("reason").isEqualTo(Reason.SENDER_NOT_ALLOWED);
-        // topics without a route accept any partner in the registry
-        assertThat(hub.unprotectWithHeaders(Destination.kafkaTopic("misc"), ledger.protect(Destination.kafkaTopic("misc"), MESSAGE))
-                .payload()).isEqualTo(MESSAGE);
+        // deny by default: once senders are allow-listed, an unrouted topic accepts no one
+        assertThatThrownBy(() -> hub.unprotectWithHeaders(Destination.kafkaTopic("misc"),
+                ledger.protect(Destination.kafkaTopic("misc"), MESSAGE)))
+                .isInstanceOf(MleException.class).extracting("reason").isEqualTo(Reason.SENDER_NOT_ALLOWED);
+        // and so does a route without an accept-from list
+        assertThatThrownBy(() -> hub.unprotectWithHeaders(PAY_REQ, payments.protect(PAY_REQ, MESSAGE)))
+                .isInstanceOf(MleException.class).extracting("reason").isEqualTo(Reason.SENDER_NOT_ALLOWED);
+        // unless the protector opts out
+        PayloadProtector lenient = PayloadProtector.builder().keyProvider(net.get("hub"))
+                .routes(hub.routes()).strictRoutes(false).build();
+        assertThat(lenient.unprotectWithHeaders(Destination.kafkaTopic("misc"),
+                ledger.protect(Destination.kafkaTopic("misc"), MESSAGE)).payload()).isEqualTo(MESSAGE);
     }
 
     @Test

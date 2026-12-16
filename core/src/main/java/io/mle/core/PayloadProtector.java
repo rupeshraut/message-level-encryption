@@ -206,6 +206,7 @@ public interface PayloadProtector {
         Routes routes = Routes.none();
         boolean requireBinding = true;
         boolean bindDestination = true;
+        Boolean strictRoutes;
 
         private Builder() {
         }
@@ -360,6 +361,20 @@ public interface PayloadProtector {
          */
         public Builder requireBinding(boolean require) {
             this.requireBinding = require;
+            return this;
+        }
+
+        /**
+         * Deny by default for multi-partner setups. When on, a message received on a destination that
+         * matches no route, or on a route without an {@code acceptFrom} list, is rejected with
+         * {@code SENDER_NOT_ALLOWED}; use {@code acceptFrom("**")} to accept every registered partner on a
+         * route. Defaults to on as soon as any route has an {@code acceptFrom} list (you are allow-listing
+         * senders, so everything not allow-listed is denied), and off otherwise (single partner, or routes
+         * used only for keys and replay settings).
+         * Direct {@code unprotect(jose)} calls without a destination are not affected.
+         */
+        public Builder strictRoutes(boolean strict) {
+            this.strictRoutes = strict;
             return this;
         }
 

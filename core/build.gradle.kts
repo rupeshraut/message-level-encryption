@@ -8,4 +8,5 @@ dependencies {
     testRuntimeOnly(libs.slf4j.simple)
     testImplementation(platform(libs.spring.boot.dependencies))
     testImplementation("com.h2database:h2")
+    testImplementation(libs.bcpkix)
 }

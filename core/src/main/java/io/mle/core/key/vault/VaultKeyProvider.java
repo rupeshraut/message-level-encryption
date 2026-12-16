@@ -65,6 +65,7 @@ public final class VaultKeyProvider implements KeyProvider {
                 .peerKeys(peer::get)
                 .signingKeyId(b.signingKeyId)
                 .encryptionKeyId(b.encryptionKeyId)
+                .peerKeyPolicy(b.peerKeyPolicy)
                 .build();
     }
 
@@ -210,6 +211,13 @@ public final class VaultKeyProvider implements KeyProvider {
         private Duration refreshInterval = Duration.ofMinutes(5);
         private Duration maxStaleness = Duration.ofHours(24);
         private boolean allowInsecure;
+        private io.mle.core.key.PeerKeyPolicy peerKeyPolicy = io.mle.core.key.PeerKeyPolicy.validityOnly();
+
+        /** Checks partner keys from Vault must pass: pins kept outside Vault, x5c chain, validity. */
+        public Builder peerKeyPolicy(io.mle.core.key.PeerKeyPolicy policy) {
+            this.peerKeyPolicy = Objects.requireNonNull(policy, "policy");
+            return this;
+        }
         private Duration timeout = Duration.ofSeconds(10);
         private HttpClient httpClient;
         private Clock clock = Clock.systemUTC();
