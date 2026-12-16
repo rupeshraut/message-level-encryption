@@ -93,7 +93,7 @@ The public key that `mle-keytool csr` generated and the one in the certificate a
 
 Venafi never sees your private key and plays no part at runtime: messages never touch it.
 
-**Current gap:** the library trusts a partner key because its `kid` is pinned in your `peer-jwks`. It does not yet validate the `x5c` chain against your CA or check revocation at runtime. Until that is added, the CA signature gives you governance and a checked hand-over of keys, not runtime trust. Check partner certificates against the CA when you import them (`openssl verify -CAfile ca.pem partner-cert.pem`).
+**Current gap:** the library trusts a partner key because its `kid` is pinned in your `peer-jwks`. It does not yet validate the `x5c` chain against your CA or check revocation at runtime. Until that is added, the CA signature gives you governance and a checked hand-over of keys, not runtime trust. Check partner certificates against the CA when you import them (`openssl verify -CAfile ca.pem partner-cert.pem`). A partner's bare public key (imported with `--public-key`) has no certificate at all, so the thumbprint check with the partner is the only proof of origin.
 
 ### Which key is used for what (JWS vs JWE)
 
@@ -384,6 +384,15 @@ mle-keytool import --use sig --cert partner-sig-cert.pem --public-jwks peer.jwks
 mle-keytool import --use enc --cert partner-enc-cert.pem --public-jwks peer.jwks.json
 vault kv patch secret/mle/$APP peer-jwks=@peer.jwks.json
 ```
+
+If a partner sends bare public keys (`-----BEGIN PUBLIC KEY-----`, RSA 2048+ or EC P-256) instead of certs, import them with `--public-key`. There is no CN, so `--kid` is required: use the kid the partner puts in their JOSE headers.
+
+```bash
+mle-keytool import --use sig --public-key partner-sig.pem --kid partner-sig-2026q4 --public-jwks peer.jwks.json
+mle-keytool import --use enc --public-key partner-enc.pem --kid partner-enc-2026q4 --public-jwks peer.jwks.json
+```
+
+These JWKs have no `x5c` and no expiry date, and no CA vouches for them. The tool warns and prints each key's SHA-256 JWK thumbprint (RFC 7638): confirm it with the partner over a second channel (a call or signed email, not the email that carried the key) before you store the file in Vault. Track the partner's rotation dates yourself.
 
 If a partner sends a JWKS instead, merge its keys into `peer.jwks.json`. With several partners, all their keys go in the same `peer-jwks`, and `mle.keys.encryption-key-id` picks which partner key outbound messages are encrypted to.
 

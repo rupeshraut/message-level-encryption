@@ -217,6 +217,130 @@ class MleKeytoolTest {
         assertThat(JWKSet.parse(Files.readString(own)).getKeyByKeyId("orders-enc-q").isPrivate()).isTrue();
     }
 
+    /** Writes the public key of APP-USE-SUFFIX's certificate as a bare "BEGIN PUBLIC KEY" PEM, as a partner would send it. */
+    private Path barePublicKey(Path folder, String kid) throws Exception {
+        X509Certificate cert = KeyFactoryUtil.readCertificate(Files.readString(folder.resolve(kid + "-cert.pem")));
+        Path pem = folder.resolve(kid + "-pub.pem");
+        Files.writeString(pem, KeyFactoryUtil.toPem(cert.getPublicKey()));
+        return pem;
+    }
+
+    private void importBareKeys(Path partner, String partnerApp, Path peer) throws Exception {
+        for (String use : new String[] {"sig", "enc"}) {
+            String kid = partnerApp + "-" + use + "-2026q4";
+            assertThat(run("import", "--use", use, "--public-key", barePublicKey(partner, kid).toString(),
+                    "--kid", kid, "--public-jwks", peer.toString())).as(errBytes.toString(UTF_8)).isZero();
+        }
+    }
+
+    private void bareKeyRoundTrip(String... ec) throws Exception {
+        Path orders = Files.createDirectories(dir.resolve("orders"));
+        Path payments = Files.createDirectories(dir.resolve("payments"));
+        csrRoute("orders", orders, ec);
+        csrRoute("payments", payments, ec);
+        Path ordersPeer = orders.resolve("peer.jwks.json");
+        Path paymentsPeer = payments.resolve("peer.jwks.json");
+        importBareKeys(payments, "payments", ordersPeer);
+        importBareKeys(orders, "orders", paymentsPeer);
+
+        JWKSet peer = JWKSet.parse(Files.readString(ordersPeer));
+        assertThat(peer.getKeys()).extracting(JWK::getKeyID)
+                .containsExactlyInAnyOrder("payments-sig-2026q4", "payments-enc-2026q4");
+        assertThat(peer.getKeys()).noneMatch(JWK::isPrivate).allMatch(k -> k.getX509CertChain() == null);
+        // same key material as the certificate-based public JWKS the partner would otherwise have sent
+        JWKSet fromCerts = JWKSet.parse(Files.readString(payments.resolve("payments-public.jwks.json")));
+        for (JWK k : peer.getKeys()) {
+            JWK expected = fromCerts.getKeyByKeyId(k.getKeyID());
+            assertThat(k.computeThumbprint()).isEqualTo(expected.computeThumbprint());
+            assertThat(k.getAlgorithm()).isEqualTo(expected.getAlgorithm());
+            assertThat(k.getKeyUse()).isEqualTo(expected.getKeyUse());
+        }
+
+        PayloadProtector ordersSide = PayloadProtector.builder().keyProvider(KeyProviders.fromJwksFiles(
+                orders.resolve("orders-own.jwks.json"), ordersPeer)).build();
+        PayloadProtector paymentsSide = PayloadProtector.builder().keyProvider(KeyProviders.fromJwksFiles(
+                payments.resolve("payments-own.jwks.json"), paymentsPeer)).build();
+        String request = ordersSide.protect("order 42".getBytes(UTF_8));
+        assertThat(JWEObject.parse(request).getHeader().getKeyID()).isEqualTo("payments-enc-2026q4");
+        assertThat(paymentsSide.unprotectWithHeaders(request).signerKeyId()).isEqualTo("orders-sig-2026q4");
+        String response = paymentsSide.protect("ok".getBytes(UTF_8));
+        assertThat(ordersSide.unprotectWithHeaders(response).signerKeyId()).isEqualTo("payments-sig-2026q4");
+    }
+
+    @Test
+    void importBareRsaPublicKeysFromPartner() throws Exception {
+        bareKeyRoundTrip();
+        String err = errBytes.toString(UTF_8);
+        assertThat(err).contains("warning: payments-enc-2026q4 is a bare public key with no certificate",
+                "thumbprint");
+        assertThat(outBytes.toString(UTF_8)).contains("Added public payments-enc-2026q4", "alg=RSA-OAEP-256", "no x5c");
+    }
+
+    @Test
+    void importBareEcPublicKeysFromPartner() throws Exception {
+        bareKeyRoundTrip("--ec");
+        JWK enc = JWKSet.parse(Files.readString(dir.resolve("orders/peer.jwks.json"))).getKeyByKeyId("payments-enc-2026q4");
+        assertThat(enc.getAlgorithm()).isEqualTo(JWEAlgorithm.ECDH_ES_A256KW);
+    }
+
+    @Test
+    void importBarePkcs1RsaPublicKey() throws Exception {
+        KeyPair pair = KeyFactoryUtil.generate(KeyFactoryUtil.Family.RSA);
+        byte[] pkcs1 = org.bouncycastle.asn1.x509.SubjectPublicKeyInfo.getInstance(pair.getPublic().getEncoded())
+                .parsePublicKey().getEncoded();
+        Path pem = dir.resolve("partner-pkcs1.pem");
+        Files.writeString(pem, KeyFactoryUtil.toPem(new org.bouncycastle.util.io.pem.PemObject("RSA PUBLIC KEY", pkcs1)));
+        Path peer = dir.resolve("peer.jwks.json");
+
+        assertThat(run("import", "--use", "sig", "--public-key", pem.toString(), "--kid", "acme-sig-1",
+                "--public-jwks", peer.toString())).as(errBytes.toString(UTF_8)).isZero();
+        assertThat(JWKSet.parse(Files.readString(peer)).getKeyByKeyId("acme-sig-1").getAlgorithm())
+                .isEqualTo(JWSAlgorithm.PS256);
+    }
+
+    @Test
+    void importBarePublicKeyRejectsBadInput() throws Exception {
+        Path peer = dir.resolve("peer.jwks.json");
+        KeyPair rsa = KeyFactoryUtil.generate(KeyFactoryUtil.Family.RSA);
+        Path good = dir.resolve("good.pem");
+        Files.writeString(good, KeyFactoryUtil.toPem(rsa.getPublic()));
+
+        // kid is required: there is no CN to read it from
+        assertThat(run("import", "--use", "enc", "--public-key", good.toString(), "--public-jwks", peer.toString()))
+                .isEqualTo(2);
+        assertThat(errBytes.toString(UTF_8)).contains("--kid is required with --public-key");
+
+        // public keys only go to the public JWKS
+        assertThat(run("import", "--use", "enc", "--public-key", good.toString(), "--kid", "k",
+                "--own-jwks", dir.resolve("own.json").toString(), "--public-jwks", peer.toString())).isEqualTo(2);
+
+        // a private key sent by mistake
+        Path priv = dir.resolve("priv.pem");
+        Files.writeString(priv, KeyFactoryUtil.privateKeyPem(rsa.getPrivate()));
+        assertThat(run("import", "--use", "enc", "--public-key", priv.toString(), "--kid", "k",
+                "--public-jwks", peer.toString())).isEqualTo(2);
+        assertThat(errBytes.toString(UTF_8)).contains("PRIVATE key");
+
+        // weak RSA and unsupported curves
+        java.security.KeyPairGenerator g = java.security.KeyPairGenerator.getInstance("RSA");
+        g.initialize(1024);
+        Path weak = dir.resolve("weak.pem");
+        Files.writeString(weak, KeyFactoryUtil.toPem(g.generateKeyPair().getPublic()));
+        assertThat(run("import", "--use", "enc", "--public-key", weak.toString(), "--kid", "k",
+                "--public-jwks", peer.toString())).isEqualTo(2);
+        assertThat(errBytes.toString(UTF_8)).contains("1024 bits");
+
+        java.security.KeyPairGenerator ec = java.security.KeyPairGenerator.getInstance("EC");
+        ec.initialize(new java.security.spec.ECGenParameterSpec("secp384r1"));
+        Path p384 = dir.resolve("p384.pem");
+        Files.writeString(p384, KeyFactoryUtil.toPem(ec.generateKeyPair().getPublic()));
+        assertThat(run("import", "--use", "sig", "--public-key", p384.toString(), "--kid", "k",
+                "--public-jwks", peer.toString())).isEqualTo(2);
+        assertThat(errBytes.toString(UTF_8)).contains("only P-256 is supported");
+
+        assertThat(peer).doesNotExist();
+    }
+
     @Test
     void generateRequiresExplicitSelfSignedFlag() {
         assertThat(run("generate", "--app", "orders", "--out", dir.toString())).isEqualTo(2);
