@@ -20,8 +20,8 @@ import org.apache.kafka.common.serialization.Deserializer;
  * <ul>
  *   <li>Marked (header) or JOSE-shaped values are always unprotected, even when protection is
  *       switched off, so a switch-off never leaves consumers with unreadable records.</li>
- *   <li>Unprotected values are rejected when the protector's {@link InboundPolicy} is REQUIRED and
- *       protection is on; with OPTIONAL they pass through (useful during rollout).</li>
+ *   <li>Unprotected values are rejected when the protector's {@link InboundPolicy} is REQUIRED,
+ *       whether or not protection is switched on; with OPTIONAL they pass through (useful during rollout).</li>
  *   <li>Per topic, the protector's routes can restrict which partner signing keys are accepted
  *       ({@code payments.response} only from {@code payments-sig-*}), override the inbound policy, or
  *       switch the topic off.</li>
@@ -39,6 +39,7 @@ public class MleDeserializer<T> implements Deserializer<T> {
     private PayloadProtector protector;
     private boolean enabled = true;
     private boolean isKey;
+    private boolean rejectTombstones;
 
     public MleDeserializer() {}
 
@@ -61,6 +62,12 @@ public class MleDeserializer<T> implements Deserializer<T> {
         }
         delegate.configure(configs, isKey);
         enabled = MleKafkaConfig.enabled(configs);
+        rejectTombstones = "reject".equalsIgnoreCase(String.valueOf(configs.get(MleKafkaConfig.TOMBSTONES)).trim());
+    }
+
+    /** Rejects null values (tombstones), which carry no signature. For topics that are not compacted. */
+    public void setRejectTombstones(boolean reject) {
+        this.rejectTombstones = reject;
     }
 
     public void setEnabled(boolean enabled) {
@@ -78,7 +85,14 @@ public class MleDeserializer<T> implements Deserializer<T> {
     }
 
     private byte[] unprotect(String topic, Headers headers, byte[] data) {
+        if (headers != null && !isKey) {
+            headers.remove(MleKafkaConfig.PENDING_REPLAY_HEADER); // only we may set it, tombstones included
+        }
         if (data == null) {
+            if (rejectTombstones) {
+                throw new SerializationException("Tombstone (null value) rejected on topic " + topic
+                        + ": tombstones cannot be signed (" + MleKafkaConfig.TOMBSTONES + "=reject)");
+            }
             return null;
         }
         boolean marked = false;
@@ -87,9 +101,6 @@ public class MleDeserializer<T> implements Deserializer<T> {
             marked = h != null && MleKafkaConfig.HEADER_VALUE.equals(new String(h.value(), StandardCharsets.US_ASCII));
         }
         Destination destination = Destination.kafkaTopic(topic);
-        if (headers != null && !isKey) {
-            headers.remove(MleKafkaConfig.PENDING_REPLAY_HEADER); // only we may set it
-        }
         String text = (marked || looksAscii(data)) ? new String(data, StandardCharsets.US_ASCII) : null;
         if (marked || PayloadProtector.looksLikeJose(text)) {
             try {
@@ -107,8 +118,8 @@ public class MleDeserializer<T> implements Deserializer<T> {
                 throw new SerializationException("Cannot verify/decrypt record from topic " + topic, e);
             }
         }
-        boolean on = enabled && protector.isEnabled(destination);
-        if (on && protector.inboundPolicy(destination) == InboundPolicy.REQUIRED) {
+        // The switches only control outbound protection: clear records need an explicit OPTIONAL policy.
+        if (protector.inboundPolicy(destination) == InboundPolicy.REQUIRED) {
             throw new SerializationException("Unprotected record rejected on topic " + topic
                     + " (inbound policy REQUIRED)");
         }

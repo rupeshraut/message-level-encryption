@@ -48,19 +48,24 @@ public final class VaultKeyProvider implements KeyProvider {
         Objects.requireNonNull(b.address, "address");
         Objects.requireNonNull(b.auth, "auth");
         Objects.requireNonNull(b.secretPath, "secretPath");
+        if (!"https".equalsIgnoreCase(b.address.getScheme()) && !b.allowInsecure) {
+            throw new IllegalArgumentException("Vault address must use https (the token would travel in clear): "
+                    + b.address + ". Call allowInsecure(true) only for local development.");
+        }
         HttpClient http = b.httpClient != null ? b.httpClient
                 : HttpClient.newBuilder().connectTimeout(b.timeout).build();
         this.client = new VaultClient(http, b.address, b.namespace, b.auth, b.timeout, b.clock);
         this.mount = b.mount;
         this.kvVersion = b.kvVersion;
-        this.own = new CachedSet(b.secretPath, b.ownKeysField, b.refreshInterval, b.clock, false);
+        this.own = new CachedSet(b.secretPath, b.ownKeysField, b.refreshInterval, b.maxStaleness, b.clock, false);
         this.peer = new CachedSet(b.peerSecretPath != null ? b.peerSecretPath : b.secretPath, b.peerKeysField,
-                b.refreshInterval, b.clock, true);
+                b.refreshInterval, b.maxStaleness, b.clock, true);
         this.delegate = JwkSetKeyProvider.builder()
                 .ownKeys(own::get)
                 .peerKeys(peer::get)
                 .signingKeyId(b.signingKeyId)
                 .encryptionKeyId(b.encryptionKeyId)
+                .peerKeyPolicy(b.peerKeyPolicy)
                 .build();
     }
 
@@ -103,16 +108,19 @@ public final class VaultKeyProvider implements KeyProvider {
         private final String path;
         private final String field;
         private final Duration ttl;
+        private final Duration maxStaleness;
         private final Clock clock;
+        private volatile Instant loadedAt = Instant.MIN;
         private final boolean publicOnly;
         private volatile JWKSet value;
         private volatile Instant expires = Instant.MIN;
         private final java.util.concurrent.locks.ReentrantLock refreshing = new java.util.concurrent.locks.ReentrantLock();
 
-        CachedSet(String path, String field, Duration ttl, Clock clock, boolean publicOnly) {
+        CachedSet(String path, String field, Duration ttl, Duration maxStaleness, Clock clock, boolean publicOnly) {
             this.path = path;
             this.field = field;
             this.ttl = ttl;
+            this.maxStaleness = maxStaleness;
             this.clock = clock;
             this.publicOnly = publicOnly;
         }
@@ -128,7 +136,7 @@ public final class VaultKeyProvider implements KeyProvider {
             }
             if (current != null) {
                 if (!refreshing.tryLock()) {
-                    return current;
+                    return checkStaleness(current);
                 }
             } else {
                 refreshing.lock();
@@ -139,7 +147,8 @@ public final class VaultKeyProvider implements KeyProvider {
                 }
                 try {
                     value = load();
-                    expires = clock.instant().plus(ttl);
+                    loadedAt = clock.instant();
+                    expires = loadedAt.plus(ttl);
                 } catch (MleException e) {
                     if (value == null) {
                         throw e;
@@ -147,7 +156,7 @@ public final class VaultKeyProvider implements KeyProvider {
                     log.warn("Refreshing keys from Vault {}/{} failed, keeping previous keys: {}", mount, path, e.getMessage());
                     expires = clock.instant().plus(ttl.dividedBy(10));
                 }
-                return value;
+                return checkStaleness(value);
             } finally {
                 refreshing.unlock();
             }
@@ -155,6 +164,18 @@ public final class VaultKeyProvider implements KeyProvider {
 
         void invalidate() {
             expires = Instant.MIN;
+        }
+
+        /**
+         * Fails closed once the keys are older than maxStaleness: a partner key removed from Vault after a
+         * compromise must not stay trusted just because Vault cannot be reached.
+         */
+        private JWKSet checkStaleness(JWKSet set) {
+            if (maxStaleness != null && clock.instant().isAfter(loadedAt.plus(maxStaleness))) {
+                throw new MleException(Reason.KEY_NOT_FOUND, "Keys from Vault " + mount + "/" + path
+                        + " were last refreshed at " + loadedAt + ", more than " + maxStaleness + " ago");
+            }
+            return set;
         }
 
         private JWKSet load() {
@@ -188,6 +209,15 @@ public final class VaultKeyProvider implements KeyProvider {
         private String signingKeyId;
         private String encryptionKeyId;
         private Duration refreshInterval = Duration.ofMinutes(5);
+        private Duration maxStaleness = Duration.ofHours(24);
+        private boolean allowInsecure;
+        private io.mle.core.key.PeerKeyPolicy peerKeyPolicy = io.mle.core.key.PeerKeyPolicy.validityOnly();
+
+        /** Checks partner keys from Vault must pass: pins kept outside Vault, x5c chain, validity. */
+        public Builder peerKeyPolicy(io.mle.core.key.PeerKeyPolicy policy) {
+            this.peerKeyPolicy = Objects.requireNonNull(policy, "policy");
+            return this;
+        }
         private Duration timeout = Duration.ofSeconds(10);
         private HttpClient httpClient;
         private Clock clock = Clock.systemUTC();
@@ -265,6 +295,21 @@ public final class VaultKeyProvider implements KeyProvider {
 
         public Builder refreshInterval(Duration refreshInterval) {
             this.refreshInterval = Objects.requireNonNull(refreshInterval);
+            return this;
+        }
+
+        /**
+         * How long the last keys keep being used while Vault cannot be reached. Past that, lookups fail
+         * with KEY_NOT_FOUND. Defaults to 24 hours; {@code null} keeps old keys forever (not recommended).
+         */
+        public Builder maxStaleness(Duration maxStaleness) {
+            this.maxStaleness = maxStaleness;
+            return this;
+        }
+
+        /** Allows an {@code http://} Vault address. For local development only: the token is sent in clear. */
+        public Builder allowInsecure(boolean allowInsecure) {
+            this.allowInsecure = allowInsecure;
             return this;
         }
 

@@ -19,9 +19,10 @@ import java.util.regex.Pattern;
  * single entry point that the REST, MQ and Kafka interceptors use. It has no framework
  * dependencies; build one with {@link #builder()}. Instances are immutable and thread-safe.
  *
- * <p>Enable/disable: {@link #isEnabled()} is the global switch. {@code protect} and
- * {@code unprotect} always do the work when called directly; interceptors must check
- * {@code isEnabled()} first and pass payloads through untouched when it returns false.
+ * <p>Enable/disable: {@link #isEnabled()} is the global switch for <em>outbound</em> protection.
+ * Interceptors send payloads in clear when it returns false. Inbound, they keep verifying protected
+ * payloads and reject clear ones unless the {@link InboundPolicy} is OPTIONAL, so a switched-off
+ * receiver never silently stops authenticating its senders.
  */
 public interface PayloadProtector {
 
@@ -30,6 +31,14 @@ public interface PayloadProtector {
 
     /** How interceptors treat inbound payloads that are not JOSE objects. */
     InboundPolicy inboundPolicy();
+
+    /**
+     * Whether inbound messages must carry the binding fields (signed recipient, destination, and for REST
+     * responses the request id they answer). Transports use it to decide how strict to be.
+     */
+    default boolean requiresBinding() {
+        return false;
+    }
 
     /** What {@link #protect(byte[])} produces. */
     ProtectionMode mode();
@@ -88,7 +97,10 @@ public interface PayloadProtector {
         return isEnabled();
     }
 
-    /** The route's inbound policy for {@code destination}; OPTIONAL when the route is switched off. */
+    /**
+     * The route's inbound policy for {@code destination}, or the global one. Switching a route or the
+     * protector off does not change it: accepting clear payloads always needs an explicit OPTIONAL.
+     */
     default InboundPolicy inboundPolicy(Destination destination) {
         return inboundPolicy();
     }
@@ -192,6 +204,9 @@ public interface PayloadProtector {
         DuplicateMarking duplicateMarking = DuplicateMarking.ON_RECEIVE;
         Clock clock = Clock.systemUTC();
         Routes routes = Routes.none();
+        boolean requireBinding = true;
+        boolean bindDestination = true;
+        Boolean strictRoutes;
 
         private Builder() {
         }
@@ -244,19 +259,25 @@ public interface PayloadProtector {
             return this;
         }
 
-        /** Signature algorithms accepted inbound. Defaults exclude {@code none}. */
+        /**
+         * Signature algorithms accepted inbound. Defaults to the asymmetric ones (PS*, RS*, ES*): with an
+         * HMAC key the receiver could forge the sender. Add HS256/384/512 explicitly if a partner needs them.
+         */
         public Builder allowedJwsAlgorithms(Set<JWSAlgorithm> algs) {
             this.allowedJwsAlgorithms = Set.copyOf(algs);
             return this;
         }
 
-        /** Key management algorithms accepted inbound. Defaults exclude RSA1_5 and RSA-OAEP (SHA-1). */
+        /**
+         * Key management algorithms accepted inbound. Defaults to RSA-OAEP-256/384/512 and ECDH-ES(+A*KW);
+         * RSA1_5, RSA-OAEP (SHA-1), PBES2 and the shared-key ones (A*KW, A*GCMKW, dir) must be added explicitly.
+         */
         public Builder allowedJweAlgorithms(Set<JWEAlgorithm> algs) {
             this.allowedJweAlgorithms = Set.copyOf(algs);
             return this;
         }
 
-        /** Content encryption methods accepted inbound. */
+        /** Content encryption methods accepted inbound. Defaults to A128GCM, A192GCM and A256GCM. */
         public Builder allowedEncryptionMethods(Set<EncryptionMethod> encs) {
             this.allowedEncryptionMethods = Set.copyOf(encs);
             return this;
@@ -329,6 +350,41 @@ public interface PayloadProtector {
          */
         public Builder routes(Routes routes) {
             this.routes = Objects.requireNonNull(routes, "routes");
+            return this;
+        }
+
+        /**
+         * Messages are bound to their recipient: outbound ones carry a signed {@code rjkt} (thumbprint of the
+         * recipient's encryption key) and, for Kafka and JMS, {@code dst} (topic or queue). Inbound, a
+         * mismatch is always rejected with reason {@code MISDIRECTED}. With this on (the default), a message
+         * without them is rejected too; turn it off only while partners on older versions still send.
+         */
+        public Builder requireBinding(boolean require) {
+            this.requireBinding = require;
+            return this;
+        }
+
+        /**
+         * Deny by default for multi-partner setups. When on, a message received on a destination that
+         * matches no route, or on a route without an {@code acceptFrom} list, is rejected with
+         * {@code SENDER_NOT_ALLOWED}; use {@code acceptFrom("**")} to accept every registered partner on a
+         * route. Defaults to on as soon as any route has an {@code acceptFrom} list (you are allow-listing
+         * senders, so everything not allow-listed is denied), and off otherwise (single partner, or routes
+         * used only for keys and replay settings).
+         * Direct {@code unprotect(jose)} calls without a destination are not affected.
+         */
+        public Builder strictRoutes(boolean strict) {
+            this.strictRoutes = strict;
+            return this;
+        }
+
+        /**
+         * Whether Kafka topics and JMS destinations are bound ({@code dst}). Turn off when names differ
+         * between sender and receiver, e.g. MirrorMaker topic prefixes or MQ remote queue definitions.
+         * Default on.
+         */
+        public Builder bindDestination(boolean bind) {
+            this.bindDestination = bind;
             return this;
         }
 

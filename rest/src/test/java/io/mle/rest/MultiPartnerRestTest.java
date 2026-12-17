@@ -43,6 +43,7 @@ class MultiPartnerRestTest {
             .route(Route.url("https://cards.partner.com/**").encryptTo("cards-enc-t1").acceptFrom("cards-sig-*"))
             .route(Route.url("https://ledger.partner.com/**").encryptTo("ledger-enc-t1").acceptFrom("ledger-sig-*"))
             .route(Route.path("/cards/**").acceptFrom("cards-sig-*"))
+            .route(Route.path("/ledger/**").acceptFrom("ledger-sig-*"))
             .build()).build();
     final PayloadProtector cards = PayloadProtector.builder().keyProvider(NET.get("cards")).build();
     final PayloadProtector ledger = PayloadProtector.builder().keyProvider(NET.get("ledger")).build();
@@ -61,6 +62,7 @@ class MultiPartnerRestTest {
         @Override protected ClientHttpResponse executeInternal() throws IOException {
             PayloadProtector server = uri.getHost().startsWith("cards") ? cards : ledger;
             MockHttpServletRequest sreq = new MockHttpServletRequest(method.name(), uri.getPath());
+            sreq.setServletPath(uri.getPath());
             getHeaders().forEach((k, v) -> v.forEach(val -> sreq.addHeader(k, val)));
             sreq.setContentType("application/json");
             sreq.setContent(getBodyAsBytes());
@@ -103,6 +105,7 @@ class MultiPartnerRestTest {
         assertThat(kidOf(fromCards.getContentAsByteArray())).isEqualTo("cards-enc-t1");
 
         assertThat(call(filter, "/cards/charge", ledger).getStatus()).isEqualTo(403);
+        assertThat(call(filter, "/unrouted", ledger).getStatus()).isEqualTo(403); // deny by default
     }
 
     @Test
@@ -116,6 +119,7 @@ class MultiPartnerRestTest {
 
     private static MockHttpServletResponse call(MleServletFilter filter, String path, PayloadProtector caller) throws Exception {
         MockHttpServletRequest req = new MockHttpServletRequest("POST", path);
+        req.setServletPath(path);
         req.setContentType("application/json");
         req.setContent(SETTINGS.envelope().wrap(caller.protect("{\"q\":1}".getBytes(StandardCharsets.UTF_8))));
         MockHttpServletResponse res = new MockHttpServletResponse();

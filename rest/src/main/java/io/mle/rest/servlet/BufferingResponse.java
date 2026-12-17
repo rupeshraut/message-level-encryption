@@ -44,6 +44,13 @@ final class BufferingResponse extends HttpServletResponseWrapper {
         return writer;
     }
 
+    /**
+     * The container would render its error page in clear, outside this filter. Keep only the status;
+     * the (empty) body then goes through the normal protected path.
+     */
+    @Override public void sendError(int sc) { resetBuffer(); setStatus(sc); }
+    @Override public void sendError(int sc, String msg) { sendError(sc); }
+
     // Length and flushing apply to the protected body, which the filter writes itself.
     @Override public void setContentLength(int len) { }
     @Override public void setContentLengthLong(long len) { }

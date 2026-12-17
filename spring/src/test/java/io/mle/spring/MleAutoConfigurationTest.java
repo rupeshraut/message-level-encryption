@@ -126,7 +126,7 @@ class MleAutoConfigurationTest {
 
     @Test
     void vaultPropertiesCreateVaultKeyProvider() {
-        runner.withPropertyValues("mle.keys.vault.address=http://127.0.0.1:1",
+        runner.withPropertyValues("mle.keys.vault.address=http://127.0.0.1:1", "mle.keys.vault.allow-insecure=true",
                         "mle.keys.vault.token=t", "mle.keys.vault.secret-path=mle/app",
                         "mle.keys.vault.refresh-interval=1m")
                 .run(ctx -> {
@@ -137,7 +137,7 @@ class MleAutoConfigurationTest {
 
     @Test
     void vaultWithoutCredentialsFailsAtStartup() {
-        runner.withPropertyValues("mle.keys.vault.address=http://127.0.0.1:1", "mle.keys.vault.secret-path=mle/app")
+        runner.withPropertyValues("mle.keys.vault.address=http://127.0.0.1:1", "mle.keys.vault.allow-insecure=true", "mle.keys.vault.secret-path=mle/app")
                 .run(ctx -> assertThat(ctx).hasFailed());
     }
 

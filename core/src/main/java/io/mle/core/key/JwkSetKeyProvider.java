@@ -30,10 +30,13 @@ import java.util.function.Supplier;
  */
 public final class JwkSetKeyProvider implements KeyProvider {
 
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(JwkSetKeyProvider.class);
+
     private final Supplier<JWKSet> ownKeys;
     private final Supplier<JWKSet> peerKeys;
     private final String signingKeyId;
     private final String encryptionKeyId;
+    private final PeerKeyPolicy peerPolicy;
     private volatile Index ownIndex;
     private volatile Index peerIndex;
 
@@ -42,6 +45,7 @@ public final class JwkSetKeyProvider implements KeyProvider {
         this.peerKeys = Objects.requireNonNull(b.peerKeys, "peerKeys");
         this.signingKeyId = b.signingKeyId;
         this.encryptionKeyId = b.encryptionKeyId;
+        this.peerPolicy = b.peerPolicy;
     }
 
     public static Builder builder() {
@@ -57,17 +61,25 @@ public final class JwkSetKeyProvider implements KeyProvider {
 
     @Override
     public JWK encryptionKey() {
-        return select(peer(), encryptionKeyId, KeyUse.ENCRYPTION, "peer encryption");
+        return trusted(select(peer(), encryptionKeyId, KeyUse.ENCRYPTION, "peer encryption"));
     }
 
     @Override
     public JWK encryptionKey(String kid) {
-        return select(peer(), kid != null ? kid : encryptionKeyId, KeyUse.ENCRYPTION, "peer encryption");
+        return trusted(select(peer(), kid != null ? kid : encryptionKeyId, KeyUse.ENCRYPTION, "peer encryption"));
     }
 
     @Override
     public JWK verificationKey(JWSHeader header) {
-        return select(peer(), header.getKeyID(), KeyUse.SIGNATURE, "peer verification");
+        return trusted(select(peer(), header.getKeyID(), KeyUse.SIGNATURE, "peer verification"));
+    }
+
+    private JWK trusted(JWK peerKey) {
+        String why = peerPolicy.rejectNow(peerKey);
+        if (why != null) {
+            throw new MleException(Reason.KEY_NOT_FOUND, "Peer key '" + peerKey.getKeyID() + "' is not trusted: " + why);
+        }
+        return peerKey;
     }
 
     @Override
@@ -81,7 +93,7 @@ public final class JwkSetKeyProvider implements KeyProvider {
         JWKSet set = ownKeys.get();
         Index i = ownIndex;
         if (i == null || i.source != set) {
-            i = new Index(set, false);
+            i = new Index(set, false, null);
             ownIndex = i;
         }
         return i;
@@ -91,7 +103,7 @@ public final class JwkSetKeyProvider implements KeyProvider {
         JWKSet set = peerKeys.get();
         Index i = peerIndex;
         if (i == null || i.source != set) {
-            i = new Index(set, true);
+            i = new Index(set, true, peerPolicy);
             peerIndex = i;
         }
         return i;
@@ -102,15 +114,26 @@ public final class JwkSetKeyProvider implements KeyProvider {
         final JWKSet source;
         final List<JWK> keys;
         final Map<String, JWK> byKid;
+        final Map<String, String> rejected;
 
-        Index(JWKSet source, boolean publicOnly) {
+        Index(JWKSet source, boolean publicOnly, PeerKeyPolicy policy) {
             this.source = source;
             if (source == null) {
                 this.keys = null;
                 this.byKid = Map.of();
+                this.rejected = Map.of();
                 return;
             }
-            this.keys = source.getKeys().stream().map(k -> publicOnly ? publicPart(k) : k).toList();
+            Map<String, String> why = new HashMap<>();
+            this.keys = source.getKeys().stream().map(k -> publicOnly ? publicPart(k) : k).filter(k -> {
+                String reason = policy == null ? null : policy.rejectOnLoad(k);
+                if (reason != null) {
+                    why.put(String.valueOf(k.getKeyID()), reason);
+                    LOG.warn("Peer key '{}' is not trusted and was dropped: {}", k.getKeyID(), reason);
+                }
+                return reason == null;
+            }).toList();
+            this.rejected = Map.copyOf(why);
             Map<String, JWK> map = new HashMap<>();
             for (JWK k : keys) {
                 if (k.getKeyID() != null) {
@@ -128,7 +151,9 @@ public final class JwkSetKeyProvider implements KeyProvider {
         if (kid != null) {
             JWK key = set.byKid.get(kid);
             if (key == null) {
-                throw new MleException(Reason.KEY_NOT_FOUND, "No " + what + " key with kid '" + kid + "'");
+                String rejected = set.rejected.get(kid);
+                throw new MleException(Reason.KEY_NOT_FOUND, "No " + what + " key with kid '" + kid + "'"
+                        + (rejected != null ? " (present but not trusted: " + rejected + ")" : ""));
             }
             if (key.getKeyUse() != null && !use.equals(key.getKeyUse())) {
                 throw new MleException(Reason.KEY_NOT_FOUND,
@@ -166,8 +191,18 @@ public final class JwkSetKeyProvider implements KeyProvider {
         private Supplier<JWKSet> peerKeys;
         private String signingKeyId;
         private String encryptionKeyId;
+        private PeerKeyPolicy peerPolicy = PeerKeyPolicy.validityOnly();
 
         private Builder() {
+        }
+
+        /**
+         * Checks partner keys must pass before they are used: pinned thumbprints, an x5c chain to trust
+         * anchors, validity dates. Defaults to validity dates only.
+         */
+        public Builder peerKeyPolicy(PeerKeyPolicy policy) {
+            this.peerPolicy = Objects.requireNonNull(policy, "policy");
+            return this;
         }
 
         /** This application's private keys (signing and decryption). */

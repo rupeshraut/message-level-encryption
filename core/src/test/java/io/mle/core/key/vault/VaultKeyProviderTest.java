@@ -14,8 +14,11 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.mle.core.MleException;
 import io.mle.core.PayloadProtector;
+import io.mle.testing.VirtualThreads;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -26,6 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
 /** Runs against a fake Vault HTTP server built on the JDK HttpServer. */
@@ -38,6 +42,7 @@ class VaultKeyProviderTest {
     private final AtomicInteger reads = new AtomicInteger();
     private final AtomicInteger logins = new AtomicInteger();
     private volatile int forcedStatus;
+    private volatile long loginDelayMs;
 
     @BeforeEach
     void startFakeVault() throws IOException {
@@ -62,6 +67,13 @@ class VaultKeyProviderTest {
         }
         if (path.equals("/v1/auth/approle/login")) {
             logins.incrementAndGet();
+            if (loginDelayMs > 0) {
+                try {
+                    Thread.sleep(loginDelayMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             String body = new String(ex.getRequestBody().readAllBytes(), UTF_8);
             boolean ok = body.contains("\"role_id\":\"role-1\"") && body.contains("\"secret_id\":\"s3cret\"");
             respond(ex, ok ? 200 : 400, ok ? "{\"auth\":{\"client_token\":\"approle-token\",\"lease_duration\":3600}}" : "{}");
@@ -110,7 +122,7 @@ class VaultKeyProviderTest {
     void readsJwksStringsFromKv2WithToken() throws Exception {
         putLoopback("mle/app", keys("1"), false);
         VaultKeyProvider keys = VaultKeyProvider.builder()
-                .address(address).auth(VaultAuth.token("root")).namespace("team-a").secretPath("mle/app").build();
+                .address(address).allowInsecure(true).auth(VaultAuth.token("root")).namespace("team-a").secretPath("mle/app").build();
 
         PayloadProtector p = PayloadProtector.builder().keyProvider(keys).build();
 
@@ -122,7 +134,7 @@ class VaultKeyProviderTest {
     void readsJwksObjectsWithAppRoleLogin() throws Exception {
         putLoopback("mle/app", keys("1"), true);
         VaultKeyProvider keys = VaultKeyProvider.builder()
-                .address(address).auth(VaultAuth.appRole("role-1", "s3cret")).secretPath("mle/app").build();
+                .address(address).allowInsecure(true).auth(VaultAuth.appRole("role-1", "s3cret")).secretPath("mle/app").build();
 
         PayloadProtector p = PayloadProtector.builder().keyProvider(keys).build();
         p.unprotect(p.protect("hi".getBytes(UTF_8)));
@@ -132,12 +144,31 @@ class VaultKeyProviderTest {
     }
 
     @Test
+    void slowAppRoleLoginOnVirtualThreadsLogsInOnceWithoutPinning() throws Exception {
+        Assumptions.assumeTrue(VirtualThreads.available(), "virtual threads need Java 21+");
+        putLoopback("mle/app", keys("1"), true);
+        loginDelayMs = 300;
+        VaultClient client = new VaultClient(HttpClient.newHttpClient(), URI.create(address), null,
+                VaultAuth.appRole("role-1", "s3cret"), Duration.ofSeconds(10), Clock.systemUTC());
+
+        // 100 virtual threads need a token at once: one logs in (a blocking HTTP call), the rest wait
+        // on the lock. With a synchronized login, Java 21-23 pins the carrier during the HTTP call
+        // and blocks every other caller on the monitor.
+        List<String> pinned = VirtualThreads.runAndReportPinning(() -> VirtualThreads.runConcurrently(100,
+                () -> client.readSecret("secret", "mle/app", 2)));
+
+        assertThat(pinned).isEmpty();
+        assertThat(logins).hasValue(1);
+        assertThat(reads).hasValue(100);
+    }
+
+    @Test
     void peerKeysFromSeparateSecretAreStrippedToPublic() throws Exception {
         JWKSet set = keys("1");
         putKv2("mle/own", Map.of("own-jwks", set.toString(false)));
         putKv2("mle/partner", Map.of("peer-jwks", set.toString(false))); // private parts on purpose
         VaultKeyProvider keys = VaultKeyProvider.builder()
-                .address(address).auth(VaultAuth.token("root"))
+                .address(address).allowInsecure(true).auth(VaultAuth.token("root"))
                 .secretPath("mle/own").peerSecretPath("mle/partner").build();
 
         assertThat(keys.encryptionKey().isPrivate()).isFalse();
@@ -149,7 +180,7 @@ class VaultKeyProviderTest {
         putLoopback("mle/app", keys("old"), false);
         MutableClock clock = new MutableClock();
         VaultKeyProvider keys = VaultKeyProvider.builder()
-                .address(address).auth(VaultAuth.token("root")).secretPath("mle/app")
+                .address(address).allowInsecure(true).auth(VaultAuth.token("root")).secretPath("mle/app")
                 .refreshInterval(Duration.ofMinutes(5)).clock(clock).build();
 
         assertThat(keys.signingKey().getKeyID()).isEqualTo("sig-old");
@@ -168,7 +199,7 @@ class VaultKeyProviderTest {
         putLoopback("mle/app", keys("1"), false);
         MutableClock clock = new MutableClock();
         VaultKeyProvider keys = VaultKeyProvider.builder()
-                .address(address).auth(VaultAuth.token("root")).secretPath("mle/app").clock(clock).build();
+                .address(address).allowInsecure(true).auth(VaultAuth.token("root")).secretPath("mle/app").clock(clock).build();
         keys.signingKey();
 
         forcedStatus = 503;
@@ -178,9 +209,31 @@ class VaultKeyProviderTest {
     }
 
     @Test
+    void failsClosedOnceKeysAreOlderThanMaxStaleness() throws Exception {
+        putLoopback("mle/app", keys("1"), false);
+        MutableClock clock = new MutableClock();
+        VaultKeyProvider keys = VaultKeyProvider.builder()
+                .address(address).allowInsecure(true).auth(VaultAuth.token("root")).secretPath("mle/app")
+                .maxStaleness(Duration.ofHours(2)).clock(clock).build();
+        keys.signingKey();
+
+        forcedStatus = 503;
+        clock.advance(Duration.ofHours(3));
+
+        assertThatThrownBy(keys::signingKey).isInstanceOf(MleException.class).hasMessageContaining("last refreshed");
+    }
+
+    @Test
+    void plainHttpVaultIsRefusedByDefault() {
+        assertThatThrownBy(() -> VaultKeyProvider.builder()
+                .address("http://vault.example.com:8200").auth(VaultAuth.token("t")).secretPath("mle/app").build())
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("https");
+    }
+
+    @Test
     void failsClearlyWhenNothingWasEverLoaded() {
         VaultKeyProvider keys = VaultKeyProvider.builder()
-                .address(address).auth(VaultAuth.token("wrong")).secretPath("mle/app").build();
+                .address(address).allowInsecure(true).auth(VaultAuth.token("wrong")).secretPath("mle/app").build();
 
         assertThatThrownBy(keys::signingKey)
                 .isInstanceOf(MleException.class)
@@ -193,7 +246,7 @@ class VaultKeyProviderTest {
     void missingFieldIsReported() {
         putKv2("mle/app", Map.of("something-else", "x"));
         VaultKeyProvider keys = VaultKeyProvider.builder()
-                .address(address).auth(VaultAuth.token("root")).secretPath("mle/app").build();
+                .address(address).allowInsecure(true).auth(VaultAuth.token("root")).secretPath("mle/app").build();
 
         assertThatThrownBy(keys::signingKey).isInstanceOf(MleException.class).hasMessageContaining("own-jwks");
     }
@@ -204,7 +257,7 @@ class VaultKeyProviderTest {
         secrets.put("/v1/kv/mle/app", JSONObjectUtils.toJSONString(
                 Map.of("data", Map.of("own-jwks", set.toString(false), "peer-jwks", set.toPublicJWKSet().toString()))));
         VaultKeyProvider keys = VaultKeyProvider.builder()
-                .address(address).auth(VaultAuth.token("root")).mount("kv").kvVersion(1).secretPath("mle/app").build();
+                .address(address).allowInsecure(true).auth(VaultAuth.token("root")).mount("kv").kvVersion(1).secretPath("mle/app").build();
 
         assertThat(keys.signingKey().getKeyID()).isEqualTo("sig-1");
     }

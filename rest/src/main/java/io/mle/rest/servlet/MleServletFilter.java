@@ -53,15 +53,14 @@ public class MleServletFilter implements Filter {
     public void doFilter(ServletRequest req, ServletResponse res, FilterChain chain)
             throws IOException, ServletException {
         if (!(req instanceof HttpServletRequest request) || !(res instanceof HttpServletResponse response)
-                || !settings.isEnabled() || settings.isExcluded(pathOf(request))) {
+                || settings.isExcluded(pathOf(request))) {
             chain.doFilter(req, res);
             return;
         }
         Destination destination = Destination.httpPath(pathOf(request));
-        if (!protector.isEnabled(destination)) {
-            chain.doFilter(req, res);
-            return;
-        }
+        // The switches only control whether responses are protected. Requests are always checked:
+        // a clear body is accepted only under an explicit OPTIONAL inbound policy.
+        boolean outbound = settings.isEnabled() && protector.isEnabled(destination);
 
         HttpServletRequest downstreamRequest = request;
         boolean protectedRequest = false;
@@ -92,32 +91,51 @@ public class MleServletFilter implements Filter {
             downstreamRequest = new DecryptedRequest(request, body);
         }
 
-        boolean protectResponse = settings.isEncryptResponses()
+        boolean protectResponse = outbound && settings.isEncryptResponses()
                 && (protectedRequest || MleRestSettings.ACCEPT_VALUE.equalsIgnoreCase(
                         request.getHeader(MleRestSettings.ACCEPT_HEADER)));
         if (!protectResponse) {
             chain.doFilter(downstreamRequest, response);
+            confirmProcessed(inbound);
             return;
         }
 
         BufferingResponse buffered = new BufferingResponse(response);
         chain.doFilter(downstreamRequest, buffered);
+        confirmProcessed(inbound);
         byte[] body = buffered.toByteArray();
         if (body.length == 0) {
             response.setContentLength(0);
             return;
         }
-        byte[] envelope = settings.envelope().wrap(protector.protectReply(destination, inbound, body));
+        String requestId = MleRestSettings.validRequestId(request.getHeader(MleRestSettings.REQUEST_ID_HEADER));
+        java.util.Map<String, Object> replyHeaders = requestId == null ? java.util.Map.of()
+                : java.util.Map.of(MleRestSettings.IN_REPLY_TO, requestId);
+        byte[] envelope = settings.envelope().wrap(protector.protectReply(destination, inbound, body, replyHeaders));
         response.setContentType(MleRestSettings.JSON_MEDIA_TYPE);
         response.setContentLength(envelope.length);
         response.getOutputStream().write(envelope);
         response.flushBuffer();
     }
 
-    private static String pathOf(HttpServletRequest request) {
-        String uri = request.getRequestURI();
-        String ctx = request.getContextPath();
-        return (uri != null && ctx != null && !ctx.isEmpty() && uri.startsWith(ctx)) ? uri.substring(ctx.length()) : uri;
+    /** Records the request's message id once the application handled it (AFTER_PROCESSING routes). */
+    private void confirmProcessed(UnprotectedPayload inbound) {
+        if (inbound != null && inbound.pendingMark() != null) {
+            protector.confirmProcessed(inbound.pendingMark());
+        }
+    }
+
+    /**
+     * The path the container dispatches on: decoded and normalized ({@code servletPath + pathInfo}),
+     * never the raw {@code getRequestURI()}. The raw URI keeps {@code ..}, {@code ;} path parameters and
+     * percent-encoding, so {@code /actuator/..;/payments} would match an excluded {@code /actuator/**}
+     * (or miss a {@code /payments/**} route) while the container still routes it to {@code /payments}.
+     */
+    static String pathOf(HttpServletRequest request) {
+        String servletPath = request.getServletPath();
+        String pathInfo = request.getPathInfo();
+        String path = (servletPath == null ? "" : servletPath) + (pathInfo == null ? "" : pathInfo);
+        return path.isEmpty() ? "/" : path;
     }
 
     private static boolean hasBody(HttpServletRequest request) {

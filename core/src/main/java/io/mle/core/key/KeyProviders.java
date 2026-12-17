@@ -59,6 +59,17 @@ public final class KeyProviders {
      */
     public static JwkSetKeyProvider fromKeyStore(KeyStore ownKeyStore, char[] keyPassword, KeyStore peerTrustStore,
                                                  String signingAlias, String encryptionAlias) {
+        return fromKeyStore(ownKeyStore, keyPassword, peerTrustStore, signingAlias, encryptionAlias,
+                PeerKeyPolicy.validityOnly());
+    }
+
+    /**
+     * Like {@link #fromKeyStore(KeyStore, char[], KeyStore, String, String)}, with checks partner keys
+     * must pass. The own key store may be a PKCS#11 (HSM) key store, loaded with {@link #loadPkcs11}: the
+     * private keys then stay in the device.
+     */
+    public static JwkSetKeyProvider fromKeyStore(KeyStore ownKeyStore, char[] keyPassword, KeyStore peerTrustStore,
+                                                 String signingAlias, String encryptionAlias, PeerKeyPolicy peerPolicy) {
         try {
             JWKSet own = JWKSet.load(ownKeyStore, name -> keyPassword);
             JWKSet peer = JWKSet.load(peerTrustStore, null).toPublicJWKSet();
@@ -67,9 +78,39 @@ public final class KeyProviders {
                     .peerKeys(peer)
                     .signingKeyId(signingAlias)
                     .encryptionKeyId(encryptionAlias)
+                    .peerKeyPolicy(peerPolicy)
                     .build();
         } catch (KeyStoreException e) {
             throw new IllegalArgumentException("Cannot load keys from key store: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Opens an HSM through PKCS#11 (the JDK's SunPKCS11 provider) as a key store, for
+     * {@link #fromKeyStore(KeyStore, char[], KeyStore, String, String, PeerKeyPolicy)}. Private keys stay in
+     * the device; signing and decryption run there. Each private key entry needs a certificate, and its
+     * alias becomes the kid. Use RSA keys: the JOSE ECDH-ES decrypter needs the raw EC private key.
+     *
+     * @param config SunPKCS11 configuration: a file path, or the configuration text itself starting with
+     *               {@code --} (e.g. {@code "--name=hsm\nlibrary=/usr/lib/libCryptoki2_64.so\nslot=0"})
+     * @param pin    the token (user) PIN
+     */
+    public static KeyStore loadPkcs11(String config, char[] pin) {
+        try {
+            java.security.Provider base = java.security.Security.getProvider("SunPKCS11");
+            if (base == null) {
+                throw new IllegalStateException("The SunPKCS11 provider is not available in this JDK");
+            }
+            java.security.Provider provider = base.configure(config);
+            // Registered so that JCA picks it for operations on its (non-exportable) keys.
+            if (java.security.Security.getProvider(provider.getName()) == null) {
+                java.security.Security.addProvider(provider);
+            }
+            KeyStore ks = KeyStore.getInstance("PKCS11", provider);
+            ks.load(null, pin);
+            return ks;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Cannot open the PKCS#11 key store: " + e.getMessage(), e);
         }
     }
 

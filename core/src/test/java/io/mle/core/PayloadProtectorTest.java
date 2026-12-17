@@ -124,12 +124,26 @@ class PayloadProtectorTest {
         void sharedSecretKeys() throws Exception {
             OctetSequenceKey sig = new OctetSequenceKeyGenerator(256).keyID("hmac").keyUse(KeyUse.SIGNATURE).generate();
             OctetSequenceKey enc = new OctetSequenceKeyGenerator(256).keyID("aes").keyUse(KeyUse.ENCRYPTION).generate();
-            PayloadProtector loopback = PayloadProtector.builder().keyProvider(loopback(sig, enc)).build();
+            PayloadProtector loopback = PayloadProtector.builder().keyProvider(loopback(sig, enc))
+                    .allowedJwsAlgorithms(Set.of(JWSAlgorithm.HS256))
+                    .allowedJweAlgorithms(Set.of(JWEAlgorithm.A256KW))
+                    .build();
 
             String jose = loopback.protect(MESSAGE);
 
             assertThat(JWEObject.parse(jose).getHeader().getAlgorithm()).isEqualTo(JWEAlgorithm.A256KW);
             assertThat(loopback.unprotect(jose)).isEqualTo(MESSAGE);
+        }
+
+        @Test
+        void sharedSecretAlgorithmsAreRejectedByDefault() throws Exception {
+            OctetSequenceKey sig = new OctetSequenceKeyGenerator(256).keyID("hmac").keyUse(KeyUse.SIGNATURE).generate();
+            OctetSequenceKey enc = new OctetSequenceKeyGenerator(256).keyID("aes").keyUse(KeyUse.ENCRYPTION).generate();
+            PayloadProtector loopback = PayloadProtector.builder().keyProvider(loopback(sig, enc)).build();
+
+            assertThatThrownBy(() -> loopback.unprotect(loopback.protect(MESSAGE)))
+                    .isInstanceOf(MleException.class)
+                    .extracting(e -> ((MleException) e).reason()).isEqualTo(MleException.Reason.ALGORITHM_NOT_ALLOWED);
         }
 
         @Test
@@ -139,6 +153,8 @@ class PayloadProtectorTest {
             PayloadProtector loopback = PayloadProtector.builder()
                     .keyProvider(loopback(sig, enc))
                     .jweAlgorithm(JWEAlgorithm.DIR)
+                    .allowedJwsAlgorithms(Set.of(JWSAlgorithm.HS256))
+                    .allowedJweAlgorithms(Set.of(JWEAlgorithm.DIR))
                     .build();
 
             assertThat(loopback.unprotect(loopback.protect(MESSAGE))).isEqualTo(MESSAGE);

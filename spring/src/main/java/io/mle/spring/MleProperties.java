@@ -26,7 +26,10 @@ import org.springframework.core.io.Resource;
 @ConfigurationProperties(prefix = "mle")
 public class MleProperties {
 
-    /** Global on/off switch. Interceptors pass payloads through untouched when false. */
+    /**
+     * Global on/off switch for outbound protection. When false, payloads are sent in clear; inbound
+     * payloads are still verified, and clear ones accepted only with inbound-policy=optional.
+     */
     private boolean enabled = true;
 
     /** What outbound payloads become, and what inbound payloads must be. */
@@ -47,6 +50,51 @@ public class MleProperties {
     private final Keys keys = new Keys();
 
     private final Replay replay = new Replay();
+
+    private final AllowedAlgorithms allowedAlgorithms = new AllowedAlgorithms();
+
+    /**
+     * Reject inbound messages that do not name their recipient key (rjkt), their Kafka topic / JMS
+     * destination (dst), or, for REST responses, the request they answer (irt). Mismatches are always
+     * rejected. Turn off only while partners on older versions still send.
+     */
+    private boolean requireBinding = true;
+
+    /** Bind Kafka topics and JMS destinations (dst). Turn off when names differ between sender and receiver. */
+    private boolean bindDestination = true;
+
+    /**
+     * Deny by default: reject messages on destinations without a route, or on routes without accept-from.
+     * Unset means on as soon as any route has accept-from, off otherwise.
+     */
+    private Boolean strictRoutes;
+
+    public Boolean getStrictRoutes() { return strictRoutes; }
+    public void setStrictRoutes(Boolean strictRoutes) { this.strictRoutes = strictRoutes; }
+
+    public boolean isRequireBinding() { return requireBinding; }
+    public void setRequireBinding(boolean requireBinding) { this.requireBinding = requireBinding; }
+    public boolean isBindDestination() { return bindDestination; }
+    public void setBindDestination(boolean bindDestination) { this.bindDestination = bindDestination; }
+
+    /** Algorithms accepted inbound. Empty lists keep the defaults (asymmetric algorithms, AES-GCM only). */
+    public AllowedAlgorithms getAllowedAlgorithms() { return allowedAlgorithms; }
+
+    public static class AllowedAlgorithms {
+        /** JWS algorithms, e.g. PS256, ES256. Default: PS*, RS*, ES*. Add HS256 only for shared-key partners. */
+        private java.util.List<String> jws = new java.util.ArrayList<>();
+        /** JWE key management algorithms. Default: RSA-OAEP-256/384/512, ECDH-ES(+A128/192/256KW). */
+        private java.util.List<String> jwe = new java.util.ArrayList<>();
+        /** JWE content encryption methods. Default: A128GCM, A192GCM, A256GCM. */
+        private java.util.List<String> enc = new java.util.ArrayList<>();
+
+        public java.util.List<String> getJws() { return jws; }
+        public void setJws(java.util.List<String> jws) { this.jws = jws; }
+        public java.util.List<String> getJwe() { return jwe; }
+        public void setJwe(java.util.List<String> jwe) { this.jwe = jwe; }
+        public java.util.List<String> getEnc() { return enc; }
+        public void setEnc(java.util.List<String> enc) { this.enc = enc; }
+    }
 
     /**
      * Per-destination routes, first match wins: which partner key outbound payloads are encrypted to,
@@ -94,6 +142,15 @@ public class MleProperties {
          * JMS commit), so a redelivery after a consumer crash is accepted. Overrides mle.replay.duplicate-marking.
          */
         private io.mle.core.DuplicateMarking duplicateMarking;
+
+        /**
+         * Overrides mle.bind-destination for messages received here. Set false for queues and topics that
+         * receive messages sent elsewhere (MQ backout queues, custom dead-letter names).
+         */
+        private Boolean bindDestination;
+
+        public Boolean getBindDestination() { return bindDestination; }
+        public void setBindDestination(Boolean bindDestination) { this.bindDestination = bindDestination; }
 
         public io.mle.core.DuplicateMarking getDuplicateMarking() { return duplicateMarking; }
         public void setDuplicateMarking(io.mle.core.DuplicateMarking duplicateMarking) { this.duplicateMarking = duplicateMarking; }
@@ -180,9 +237,11 @@ public class MleProperties {
 
         /**
          * Reject a message id (jti) seen before. Uses the app's ReplayCache bean, or an in-memory
-         * cache for a single instance. Off by default: broker redelivery (Kafka/MQ) would be rejected.
+         * cache for a single instance; use store=jdbc or redis when several instances share traffic.
+         * On by default. Ids are recorded after processing (see duplicate-marking), so a broker
+         * redelivery after a crash is still accepted.
          */
-        private boolean detectDuplicates = false;
+        private boolean detectDuplicates = true;
 
         /**
          * How long message ids are kept where no age window applies (a route with max-message-age 0).
@@ -196,8 +255,11 @@ public class MleProperties {
          */
         private Store store = Store.IN_MEMORY;
 
-        /** When message ids are recorded where a route does not say: on-receive or after-processing. */
-        private io.mle.core.DuplicateMarking duplicateMarking = io.mle.core.DuplicateMarking.ON_RECEIVE;
+        /**
+         * When message ids are recorded where a route does not say: on-receive, after-processing, or auto
+         * (after-processing on Kafka and JMS, on-receive for REST and direct calls).
+         */
+        private io.mle.core.DuplicateMarking duplicateMarking = io.mle.core.DuplicateMarking.AUTO;
 
         public io.mle.core.DuplicateMarking getDuplicateMarking() { return duplicateMarking; }
         public void setDuplicateMarking(io.mle.core.DuplicateMarking duplicateMarking) { this.duplicateMarking = duplicateMarking; }
@@ -298,6 +360,24 @@ public class MleProperties {
     /** Key sources. Set either the two JWKS documents or the key store and trust store. */
     public static class Keys {
 
+        /**
+         * Pinned partner keys: kid to base64url SHA-256 JWK thumbprint (as mle-keytool import prints it).
+         * Kept here, in reviewed config, apart from the keys in Vault. When set, a partner key whose kid is
+         * not pinned or whose thumbprint differs is not trusted.
+         */
+        private java.util.Map<String, String> pinnedThumbprints = new java.util.LinkedHashMap<>();
+
+        /**
+         * PEM files with CA certificates (e.g. the Venafi issuing CA). When set, every partner key needs an
+         * x5c chain that validates to one of them.
+         */
+        private java.util.List<Resource> peerTrustAnchors = new java.util.ArrayList<>();
+
+        public java.util.Map<String, String> getPinnedThumbprints() { return pinnedThumbprints; }
+        public void setPinnedThumbprints(java.util.Map<String, String> pins) { this.pinnedThumbprints = pins; }
+        public java.util.List<Resource> getPeerTrustAnchors() { return peerTrustAnchors; }
+        public void setPeerTrustAnchors(java.util.List<Resource> anchors) { this.peerTrustAnchors = anchors; }
+
         /** JWKS with this application's private keys (signing and decryption). */
         private Resource ownJwks;
 
@@ -319,9 +399,19 @@ public class MleProperties {
 
         private final Vault vault = new Vault();
 
+        private final Hsm hsm = new Hsm();
+
         /** Keys from HashiCorp Vault's KV secrets engine. Used when mle.keys.vault.address is set. */
         public Vault getVault() {
             return vault;
+        }
+
+        /**
+         * Own private keys in a hardware security module (PKCS#11). Used when mle.keys.hsm.enabled is
+         * true; partner keys then come from peer-jwks, trust-store or Vault (peer-secret-path).
+         */
+        public Hsm getHsm() {
+            return hsm;
         }
 
         public Resource getOwnJwks() {
@@ -367,6 +457,66 @@ public class MleProperties {
         }
     }
 
+    public static class Hsm {
+
+        /** Load the own signing and decryption keys from the HSM. */
+        private boolean enabled;
+
+        /**
+         * SunPKCS11 configuration: a file path, or the configuration inline starting with "--".
+         * Alternative to library and slot.
+         */
+        private String config;
+
+        /** Path of the vendor's PKCS#11 library, e.g. /opt/safenet/lunaclient/lib/libCryptoki2_64.so. */
+        private String library;
+
+        /** PKCS#11 slot id. Leave unset to use slot-list-index. */
+        private Long slot;
+
+        /** Index in the list of slots with a token, used when slot is unset. */
+        private int slotListIndex = 0;
+
+        /**
+         * Name of an installed vendor JCA provider (e.g. LunaProvider) to use instead of SunPKCS11.
+         * Set key-store-type to match.
+         */
+        private String provider;
+
+        /** Key store type of the provider. */
+        private String keyStoreType = "PKCS11";
+
+        /** User PIN of the token. Inject it from the environment or a secret store, never commit it. */
+        private String pin;
+
+        /** Only load these key aliases (kids); startup fails if one is missing. Default: all key entries. */
+        private java.util.List<String> keyIds = new java.util.ArrayList<>();
+
+        /** How RSA-OAEP is decrypted: auto, native (provider's OAEP only) or raw-rsa (HSM raw RSA, padding in software). */
+        private io.mle.core.key.hsm.HsmKeyProvider.OaepMode oaepMode = io.mle.core.key.hsm.HsmKeyProvider.OaepMode.AUTO;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public String getConfig() { return config; }
+        public void setConfig(String config) { this.config = config; }
+        public String getLibrary() { return library; }
+        public void setLibrary(String library) { this.library = library; }
+        public Long getSlot() { return slot; }
+        public void setSlot(Long slot) { this.slot = slot; }
+        public int getSlotListIndex() { return slotListIndex; }
+        public void setSlotListIndex(int slotListIndex) { this.slotListIndex = slotListIndex; }
+        public String getProvider() { return provider; }
+        public void setProvider(String provider) { this.provider = provider; }
+        public String getKeyStoreType() { return keyStoreType; }
+        public void setKeyStoreType(String keyStoreType) { this.keyStoreType = keyStoreType; }
+        public String getPin() { return pin; }
+        public void setPin(String pin) { this.pin = pin; }
+        public java.util.List<String> getKeyIds() { return keyIds; }
+        public void setKeyIds(java.util.List<String> keyIds) { this.keyIds = keyIds; }
+        public io.mle.core.key.hsm.HsmKeyProvider.OaepMode getOaepMode() { return oaepMode; }
+        public void setOaepMode(io.mle.core.key.hsm.HsmKeyProvider.OaepMode oaepMode) { this.oaepMode = oaepMode; }
+    }
+
     public static class Vault {
 
         /** Vault address, e.g. https://vault.example.com:8200. */
@@ -408,6 +558,17 @@ public class MleProperties {
         /** How often keys are re-read from Vault. */
         private java.time.Duration refreshInterval = java.time.Duration.ofMinutes(5);
 
+        /** How long the last keys are used while Vault is unreachable; then key lookups fail closed. */
+        private java.time.Duration maxStaleness = java.time.Duration.ofHours(24);
+
+        /** Allow an http:// Vault address (local development only; the token travels in clear). */
+        private boolean allowInsecure;
+
+        public java.time.Duration getMaxStaleness() { return maxStaleness; }
+        public void setMaxStaleness(java.time.Duration maxStaleness) { this.maxStaleness = maxStaleness; }
+        public boolean isAllowInsecure() { return allowInsecure; }
+        public void setAllowInsecure(boolean allowInsecure) { this.allowInsecure = allowInsecure; }
+
         public String getAddress() { return address; }
         public void setAddress(String address) { this.address = address; }
         public String getToken() { return token; }
@@ -446,6 +607,7 @@ public class MleProperties {
 
         /** Password of private key entries. Defaults to the store password. */
         private String keyPassword;
+
 
         public Resource getLocation() {
             return location;

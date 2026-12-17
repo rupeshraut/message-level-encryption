@@ -44,6 +44,50 @@ public final class MleHttpClientSupport {
         return body(Destination.url(uri), builder, plaintext);
     }
 
+    /**
+     * One request/response exchange, bound together: the request carries a fresh
+     * {@value MleRestSettings#REQUEST_ID_HEADER}, and {@link Call#bodyHandler()} accepts only a protected
+     * response that answers it. Prefer this over the separate {@code body}/{@code bodyHandler} methods.
+     *
+     * <pre>{@code
+     * var call = mle.call(uri);
+     * var builder = HttpRequest.newBuilder(uri).header("Content-Type", "application/json");
+     * builder.POST(call.body(builder, json));
+     * byte[] answer = client.send(builder.build(), call.bodyHandler()).body();
+     * }</pre>
+     */
+    public Call call(URI uri) {
+        return new Call(Destination.url(uri), MleRestSettings.newRequestId());
+    }
+
+    /** See {@link #call(URI)}. */
+    public final class Call {
+        private final Destination destination;
+        private final String requestId;
+
+        private Call(Destination destination, String requestId) {
+            this.destination = destination;
+            this.requestId = requestId;
+        }
+
+        /** Protected body for {@code builder}; also sets the request id and asks for a protected response. */
+        public HttpRequest.BodyPublisher body(HttpRequest.Builder builder, byte[] plaintext) {
+            builder.setHeader(MleRestSettings.REQUEST_ID_HEADER, requestId);
+            return MleHttpClientSupport.this.body(destination, builder, plaintext);
+        }
+
+        /** For bodiless requests: sets the request id and asks for a protected response. */
+        public HttpRequest.Builder acceptProtected(HttpRequest.Builder builder) {
+            builder.setHeader(MleRestSettings.REQUEST_ID_HEADER, requestId);
+            return active(destination) ? builder.setHeader(MleRestSettings.ACCEPT_HEADER, MleRestSettings.ACCEPT_VALUE) : builder;
+        }
+
+        /** Unprotects the response and checks that it answers this call's request. */
+        public HttpResponse.BodyHandler<byte[]> bodyHandler() {
+            return MleHttpClientSupport.this.bodyHandler(destination, requestId);
+        }
+    }
+
     private HttpRequest.BodyPublisher body(Destination d, HttpRequest.Builder builder, byte[] plaintext) {
         if (!active(d)) return HttpRequest.BodyPublishers.ofByteArray(plaintext);
         builder.setHeader(MleRestSettings.ACCEPT_HEADER, MleRestSettings.ACCEPT_VALUE);
@@ -66,7 +110,28 @@ public final class MleHttpClientSupport {
     }
 
     private HttpResponse.BodyHandler<byte[]> bodyHandler(Destination d) {
-        return info -> HttpResponse.BodySubscribers.mapping(HttpResponse.BodySubscribers.ofByteArray(),
-                raw -> settings.envelope().unwrap(raw).map(j -> protector.unprotectWithHeaders(d, j).payload()).orElse(raw));
+        return bodyHandler(d, null);
+    }
+
+    /** {@code requestId} null: the response is not checked against a request (the older, unbound API). */
+    private HttpResponse.BodyHandler<byte[]> bodyHandler(Destination d, String requestId) {
+        return info -> HttpResponse.BodySubscribers.mapping(HttpResponse.BodySubscribers.ofByteArray(), raw -> {
+            java.util.Optional<String> jose = settings.envelope().unwrap(raw);
+            if (jose.isPresent()) {
+                io.mle.core.UnprotectedPayload answer = protector.unprotectWithHeaders(d, jose.get());
+                if (requestId != null) {
+                    MleRestSettings.checkInReplyTo(protector, answer, requestId);
+                }
+                return answer.payload();
+            }
+            // A successful answer must be protected while protection is on and inbound policy is REQUIRED;
+            // error responses (gateways) stay readable.
+            if (active(d) && raw.length > 0 && info.statusCode() / 100 == 2
+                    && protector.inboundPolicy(d) == io.mle.core.InboundPolicy.REQUIRED) {
+                throw new io.mle.core.MleException(io.mle.core.MleException.Reason.UNPROTECTED_PAYLOAD,
+                        "Unprotected " + info.statusCode() + " response");
+            }
+            return raw;
+        });
     }
 }

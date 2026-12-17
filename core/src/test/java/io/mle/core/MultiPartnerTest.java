@@ -41,6 +41,7 @@ class MultiPartnerTest {
                 .route(Route.kafkaTopic("ledger.request").encryptTo("ledger-enc-t1"))
                 .route(Route.kafkaTopic("ledger.response").acceptFrom("ledger-sig-*"))
                 .route(Route.kafkaTopic("audit.*").enabled(false))
+                .route(Route.path("/api").acceptFrom("**"))
                 .build();
         hub = PayloadProtector.builder().keyProvider(net.get("hub")).routes(routes).build();
         payments = PayloadProtector.builder().keyProvider(net.get("payments")).build();
@@ -69,17 +70,28 @@ class MultiPartnerTest {
 
     @Test
     void inboundAllowListPerTopic() {
-        String fromPayments = payments.protect(MESSAGE);
-        String fromLedger = ledger.protect(MESSAGE);
+        String fromPayments = payments.protect(PAY_RES, MESSAGE);
+        String fromLedger = ledger.protect(LEDGER_RES, MESSAGE);
+        String ledgerOnPayments = ledger.protect(PAY_RES, MESSAGE);
 
         UnprotectedPayload ok = hub.unprotectWithHeaders(PAY_RES, fromPayments);
         assertThat(ok.signerKeyId()).isEqualTo("payments-sig-t1");
         assertThat(hub.unprotectWithHeaders(LEDGER_RES, fromLedger).payload()).isEqualTo(MESSAGE);
 
-        assertThatThrownBy(() -> hub.unprotectWithHeaders(PAY_RES, fromLedger))
+        assertThatThrownBy(() -> hub.unprotectWithHeaders(PAY_RES, ledgerOnPayments))
                 .isInstanceOf(MleException.class).extracting("reason").isEqualTo(Reason.SENDER_NOT_ALLOWED);
-        // topics without a route accept any partner in the registry
-        assertThat(hub.unprotectWithHeaders(Destination.kafkaTopic("misc"), fromLedger).payload()).isEqualTo(MESSAGE);
+        // deny by default: once senders are allow-listed, an unrouted topic accepts no one
+        assertThatThrownBy(() -> hub.unprotectWithHeaders(Destination.kafkaTopic("misc"),
+                ledger.protect(Destination.kafkaTopic("misc"), MESSAGE)))
+                .isInstanceOf(MleException.class).extracting("reason").isEqualTo(Reason.SENDER_NOT_ALLOWED);
+        // and so does a route without an accept-from list
+        assertThatThrownBy(() -> hub.unprotectWithHeaders(PAY_REQ, payments.protect(PAY_REQ, MESSAGE)))
+                .isInstanceOf(MleException.class).extracting("reason").isEqualTo(Reason.SENDER_NOT_ALLOWED);
+        // unless the protector opts out
+        PayloadProtector lenient = PayloadProtector.builder().keyProvider(net.get("hub"))
+                .routes(hub.routes()).strictRoutes(false).build();
+        assertThat(lenient.unprotectWithHeaders(Destination.kafkaTopic("misc"),
+                ledger.protect(Destination.kafkaTopic("misc"), MESSAGE)).payload()).isEqualTo(MESSAGE);
     }
 
     @Test
@@ -102,10 +114,12 @@ class MultiPartnerTest {
     @Test
     void routeSwitchAndPolicy() {
         assertThat(hub.isEnabled(Destination.kafkaTopic("audit.events"))).isFalse();
-        assertThat(hub.inboundPolicy(Destination.kafkaTopic("audit.events"))).isEqualTo(InboundPolicy.OPTIONAL);
+        // Switching a route off only stops outbound protection; clear inbound payloads stay rejected.
+        assertThat(hub.inboundPolicy(Destination.kafkaTopic("audit.events"))).isEqualTo(InboundPolicy.REQUIRED);
         assertThat(hub.isEnabled(PAY_REQ)).isTrue();
         assertThat(hub.inboundPolicy(PAY_REQ)).isEqualTo(InboundPolicy.REQUIRED);
-        assertThat(hub.acceptInbound(Destination.kafkaTopic("audit.events"), "plain").payload()).isEqualTo("plain".getBytes(UTF_8));
+        assertThatThrownBy(() -> hub.acceptInbound(Destination.kafkaTopic("audit.events"), "plain"))
+                .isInstanceOf(MleException.class).extracting("reason").isEqualTo(Reason.UNPROTECTED_PAYLOAD);
         assertThatThrownBy(() -> hub.acceptInbound(PAY_RES, "plain"))
                 .isInstanceOf(MleException.class).extracting("reason").isEqualTo(Reason.UNPROTECTED_PAYLOAD);
     }

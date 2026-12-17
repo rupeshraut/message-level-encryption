@@ -1,6 +1,9 @@
 package io.mle.rest.spring;
 
+import io.mle.core.InboundPolicy;
+import io.mle.core.MleException;
 import io.mle.core.PayloadProtector;
+import io.mle.core.UnprotectedPayload;
 import io.mle.core.route.Destination;
 import io.mle.rest.MleRestSettings;
 import org.springframework.http.HttpHeaders;
@@ -51,6 +54,8 @@ public class MleClientHttpRequestInterceptor implements ClientHttpRequestInterce
             headers.setContentLength(outgoing.length);
         }
         headers.set(MleRestSettings.ACCEPT_HEADER, MleRestSettings.ACCEPT_VALUE);
+        String requestId = MleRestSettings.newRequestId();
+        headers.set(MleRestSettings.REQUEST_ID_HEADER, requestId);
 
         ClientHttpResponse response = execution.execute(request, outgoing);
         byte[] raw;
@@ -60,8 +65,19 @@ public class MleClientHttpRequestInterceptor implements ClientHttpRequestInterce
         Optional<String> jose = settings.envelope().unwrap(raw);
         byte[] plaintext;
         try {
-            // Plain responses (errors from gateways, unprotected peers) are handed back unchanged.
-            plaintext = jose.isPresent() ? protector.unprotectWithHeaders(destination, jose.get()).payload() : raw;
+            if (jose.isPresent()) {
+                UnprotectedPayload answer = protector.unprotectWithHeaders(destination, jose.get());
+                MleRestSettings.checkInReplyTo(protector, answer, requestId);
+                plaintext = answer.payload();
+            } else if (raw.length > 0 && response.getStatusCode().is2xxSuccessful()
+                    && protector.inboundPolicy(destination) == InboundPolicy.REQUIRED) {
+                // A successful answer to a protected call must be protected too, or anyone on the path
+                // (gateway, proxy) could replace it. Error responses from gateways stay readable.
+                throw new MleException(MleException.Reason.UNPROTECTED_PAYLOAD,
+                        "Unprotected " + response.getStatusCode().value() + " response from " + request.getURI().getHost());
+            } else {
+                plaintext = raw;
+            }
         } finally {
             response.close();
         }

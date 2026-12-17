@@ -33,6 +33,7 @@ import java.util.Map;
  * mle-keytool generate --app orders [--suffix 2026q4] [--ec] [--days 365] [--out DIR] [--p12 --password PW]
  * mle-keytool import   --use sig|enc --cert CERT.pem [--key KEY.pem] [--kid KID] --own-jwks F --public-jwks F
  * mle-keytool import   --use sig|enc --p12 FILE.p12 --password PW [--alias A] [--kid KID] --own-jwks F --public-jwks F
+ * mle-keytool import   --use sig|enc --public-key KEY.pem --kid KID --public-jwks F
  * </pre>
  */
 public final class MleKeytool {
@@ -227,6 +228,11 @@ public final class MleKeytool {
         Path ownPath = o.containsKey("own-jwks") ? Path.of(o.get("own-jwks")) : null;
         Path publicPath = Path.of(require(o, "public-jwks"));
 
+        if (o.containsKey("public-key")) {
+            importPublicKey(o, use, publicPath);
+            return;
+        }
+
         X509Certificate cert;
         List<X509Certificate> chain = null;
         PrivateKey key = null;
@@ -276,6 +282,39 @@ public final class MleKeytool {
         out.println("Added public " + kid + " to " + publicPath + " (expires " + cert.getNotAfter().toInstant() + ")");
     }
 
+    /**
+     * A partner's bare public key (no certificate). Nothing vouches for it, so the kid must be given and the
+     * user is told to confirm the thumbprint with the partner over a second channel.
+     */
+    private void importPublicKey(Map<String, String> o, KeyUse use, Path publicPath) {
+        for (String other : List.of("cert", "p12", "key", "own-jwks")) {
+            if (o.containsKey(other)) {
+                throw new IllegalArgumentException("--public-key cannot be combined with --" + other
+                        + "; it imports a partner's public key into --public-jwks only");
+            }
+        }
+        String kid = o.get("kid");
+        if (kid == null || kid.isBlank() || "true".equals(kid)) {
+            throw new IllegalArgumentException("--kid is required with --public-key (there is no certificate CN to read); "
+                    + "use the kid the partner puts in their JOSE headers");
+        }
+        JWK jwk = KeyFactoryUtil.toJwk(KeyFactoryUtil.readPublicKey(read(Path.of(require(o, "public-key")))), kid, use);
+        String thumbprint;
+        try {
+            thumbprint = jwk.computeThumbprint().toString();
+        } catch (com.nimbusds.jose.JOSEException e) {
+            throw new IllegalStateException("Cannot compute thumbprint: " + e.getMessage(), e);
+        }
+        err.println("warning: " + kid + " is a bare public key with no certificate. No CA vouches that it belongs to "
+                + "the partner, and it has no expiry date.");
+        err.println("         Confirm this SHA-256 JWK thumbprint with the partner over a second channel (phone, "
+                + "signed email) before you trust it:");
+        err.println("         " + thumbprint);
+        write(publicPath, upsert(publicPath, jwk).toString(), false);
+        out.println("Added public " + kid + " to " + publicPath + " (" + jwk.getKeyType() + ", use="
+                + use.identifier() + ", alg=" + jwk.getAlgorithm() + ", no x5c, thumbprint " + thumbprint + ")");
+    }
+
     // ----------------------------------------------------------------- helpers
 
     private static JWKSet upsert(Path file, JWK key) {
@@ -298,10 +337,9 @@ public final class MleKeytool {
             KeyStore ks = KeyStore.getInstance("PKCS12");
             ks.load(null, null);
             ks.setKeyEntry(alias, key, password, chain.toArray(new Certificate[0]));
-            try (var os = Files.newOutputStream(file)) {
+            try (var os = Files.newOutputStream(createPrivate(file))) {
                 ks.store(os, password);
             }
-            restrict(file);
         } catch (Exception e) {
             throw new IllegalStateException("Cannot write " + file + ": " + e.getMessage(), e);
         }
@@ -343,19 +381,31 @@ public final class MleKeytool {
             if (file.getParent() != null) {
                 Files.createDirectories(file.getParent());
             }
-            Files.writeString(file, content);
             if (secret) {
-                restrict(file);
+                Files.writeString(createPrivate(file), content);
+            } else {
+                Files.writeString(file, content);
             }
         } catch (IOException e) {
             throw new IllegalStateException("Cannot write " + file + ": " + e.getMessage(), e);
         }
     }
 
-    private static void restrict(Path file) throws IOException {
-        if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
-            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
+    /**
+     * Creates (or truncates) {@code file} so that it is owner-only from the first byte: a new file is
+     * created with mode 0600, an existing one is switched to 0600 before anything is written to it.
+     */
+    private static Path createPrivate(Path file) throws IOException {
+        if (!FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+            return file;
         }
+        var ownerOnly = PosixFilePermissions.fromString("rw-------");
+        if (Files.exists(file)) {
+            Files.setPosixFilePermissions(file, ownerOnly);
+        } else {
+            Files.createFile(file, PosixFilePermissions.asFileAttribute(ownerOnly));
+        }
+        return file;
     }
 
     private static String read(Path file) {
@@ -366,7 +416,10 @@ public final class MleKeytool {
         }
     }
 
-    private static char[] password(Map<String, String> o) {
+    private char[] password(Map<String, String> o) {
+        if (o.containsKey("password")) {
+            err.println("warning: --password is visible in the process list and shell history; prefer MLE_P12_PASSWORD");
+        }
         String pw = o.containsKey("password") ? o.get("password") : System.getenv("MLE_P12_PASSWORD");
         if (pw == null || pw.isEmpty()) {
             throw new IllegalArgumentException("PKCS12 needs --password or the MLE_P12_PASSWORD environment variable");
@@ -444,7 +497,10 @@ public final class MleKeytool {
                 --use sig|enc     what the key is for (required)
                 --cert FILE       PEM certificate (leaf first, chain may follow), optional --key FILE (PEM private key)
                 --p12 FILE        or a PKCS12 file, with --password PW and --alias A if it has several entries
-                --kid KID         kid to use (default: certificate CN, or the PKCS12 alias)
+                --public-key FILE or a partner's bare PEM public key (BEGIN PUBLIC KEY; RSA >= 2048 or EC P-256),
+                                  no certificate: needs --kid, goes to --public-jwks only, prints a thumbprint
+                                  to confirm with the partner
+                --kid KID         kid to use (default: certificate CN, or the PKCS12 alias; required with --public-key)
                 --own-jwks FILE   private JWKS to add to (needed when a private key is given)
                 --public-jwks F   public JWKS to add to (required); use this for partners' peer-jwks
 

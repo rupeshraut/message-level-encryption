@@ -49,6 +49,9 @@ Interceptor contract: check `isEnabled()` and pass through when false; on inboun
   with a token or AppRole login, caches for 5 minutes, keeps the last good keys if Vault is down.
   Default layout: secret `secret/<path>` with fields `own-jwks` (private JWKS) and `peer-jwks`
   (partner's public JWKS); the peer keys can be in a separate secret. Uses only the JDK HttpClient.
+- `HsmKeyProvider` (package `io.mle.core.key.hsm`): own private keys stay in a hardware security
+  module, reached through PKCS#11 (Java's SunPKCS11) or the HSM vendor's JCA provider. Partner
+  keys still come from JWKS, a trust store or Vault. See [docs/hsm.md](../docs/hsm.md).
 - `KeyProviders.generateTestParties()` (alice/bob with crossed keys) and `generateForTesting()`
   (loopback). Tests only.
 
@@ -92,3 +95,8 @@ mle:
     # own-jwks: file:/etc/mle/own.jwks.json   # alternative: JWKS files
     # key-store.location / trust-store.location # alternative: PKCS12/JKS
 ```
+
+## Java 17 and virtual threads
+
+Compiled for Java 17; on Java 21+ a `PayloadProtector` (and the Vault key provider) can be shared by any
+number of virtual threads without pinning carriers. See [virtual threads](../docs/virtual-threads.md).

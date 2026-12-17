@@ -89,3 +89,8 @@ With the plain consumer, call `new MleKafkaReplay(protector).confirmProcessed(re
 each record, before committing. A crash after success but before the offset commit still redelivers a
 recorded id, which is then rejected as `REPLAYED` and goes to the DLT.
 See [docs/multi-partner.md](../docs/multi-partner.md#message-age-and-duplicates-per-route).
+
+## Virtual threads
+
+Nothing to configure: on Java 21+ with `spring.threads.virtual.enabled=true`, listener containers run on
+virtual threads and the MLE serializers run there too. See [virtual threads](../docs/virtual-threads.md).

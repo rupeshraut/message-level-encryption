@@ -34,6 +34,7 @@ public final class Route {
     private final Duration maxMessageAge;
     private final Boolean detectDuplicates;
     private final DuplicateMarking duplicateMarking;
+    private Boolean bindDestination;
 
     private Route(Destination.Kind kind, String pattern, String encryptTo, List<String> acceptFrom, boolean enabled,
                   InboundPolicy inboundPolicy, Duration maxMessageAge, Boolean detectDuplicates,
@@ -82,7 +83,7 @@ public final class Route {
 
     /** kid of the partner's public encryption key that outbound payloads on this route are encrypted to. */
     public Route encryptTo(String kid) {
-        return new Route(kind, pattern, kid, acceptFrom, enabled, inboundPolicy, maxMessageAge, detectDuplicates, duplicateMarking);
+        return carry(new Route(kind, pattern, kid, acceptFrom, enabled, inboundPolicy, maxMessageAge, detectDuplicates, duplicateMarking));
     }
 
     /**
@@ -95,20 +96,21 @@ public final class Route {
     }
 
     public Route acceptFrom(List<String> kidPatterns) {
-        return new Route(kind, pattern, encryptTo, kidPatterns, enabled, inboundPolicy, maxMessageAge, detectDuplicates, duplicateMarking);
+        return carry(new Route(kind, pattern, encryptTo, kidPatterns, enabled, inboundPolicy, maxMessageAge, detectDuplicates, duplicateMarking));
     }
 
     /**
-     * Per-route switch, on top of the global one. When false, outbound payloads go out in clear and
-     * clear inbound payloads are accepted; protected inbound payloads are still decrypted.
+     * Per-route switch, on top of the global one. When false, outbound payloads go out in clear.
+     * Inbound is unchanged: protected payloads are verified and clear ones are rejected unless the
+     * route's (or the global) inbound policy is OPTIONAL.
      */
     public Route enabled(boolean enabled) {
-        return new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxMessageAge, detectDuplicates, duplicateMarking);
+        return carry(new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxMessageAge, detectDuplicates, duplicateMarking));
     }
 
     /** Overrides the protector's inbound policy for this route. {@code null} keeps the global one. */
     public Route inboundPolicy(InboundPolicy policy) {
-        return new Route(kind, pattern, encryptTo, acceptFrom, enabled, policy, maxMessageAge, detectDuplicates, duplicateMarking);
+        return carry(new Route(kind, pattern, encryptTo, acceptFrom, enabled, policy, maxMessageAge, detectDuplicates, duplicateMarking));
     }
 
     /**
@@ -118,7 +120,7 @@ public final class Route {
      * {@link Duration#ZERO} to turn the age check off there. {@code null} keeps the global window.
      */
     public Route maxMessageAge(Duration maxAge) {
-        return new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxAge, detectDuplicates, duplicateMarking);
+        return carry(new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxAge, detectDuplicates, duplicateMarking));
     }
 
     /**
@@ -128,7 +130,7 @@ public final class Route {
      * the acknowledge) carries the same {@code jti} and is rejected as {@code REPLAYED}.
      */
     public Route detectDuplicates(Boolean detect) {
-        return new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxMessageAge, detect, duplicateMarking);
+        return carry(new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxMessageAge, detect, duplicateMarking));
     }
 
     /**
@@ -137,7 +139,28 @@ public final class Route {
      * crash is accepted. {@code null} keeps the protector's setting (ON_RECEIVE by default).
      */
     public Route duplicateMarking(DuplicateMarking marking) {
-        return new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxMessageAge, detectDuplicates, marking);
+        return carry(new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxMessageAge, detectDuplicates, marking));
+    }
+
+    /**
+     * Overrides the protector's destination binding ({@code dst}) for messages received here. Set false
+     * for queues that receive messages sent elsewhere, such as an IBM MQ backout queue or a dead-letter
+     * topic with a custom name. {@code null} keeps the protector's setting.
+     */
+    public Route bindDestination(Boolean bind) {
+        Route copy = new Route(kind, pattern, encryptTo, acceptFrom, enabled, inboundPolicy, maxMessageAge, detectDuplicates, duplicateMarking);
+        copy.bindDestination = bind;
+        return copy;
+    }
+
+    private Route carry(Route copy) {
+        copy.bindDestination = bindDestination;
+        return copy;
+    }
+
+    /** Destination binding override, or {@code null}. */
+    public Boolean bindDestinationOverride() {
+        return bindDestination;
     }
 
     public boolean matches(Destination destination) {
@@ -208,6 +231,7 @@ public final class Route {
                 + (inboundPolicy != null ? " inbound " + inboundPolicy : "")
                 + (maxMessageAge != null ? " max-age " + maxMessageAge : "")
                 + (detectDuplicates != null ? " duplicates " + detectDuplicates : "")
-                + (duplicateMarking != null ? " marking " + duplicateMarking : "") + "]";
+                + (duplicateMarking != null ? " marking " + duplicateMarking : "")
+                + (bindDestination != null ? " bind-destination " + bindDestination : "") + "]";
     }
 }

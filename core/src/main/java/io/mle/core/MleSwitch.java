@@ -17,16 +17,24 @@ public final class MleSwitch implements BooleanSupplier {
     }
 
     public void enable() {
-        enabled.set(true);
+        set(true);
     }
 
     public void disable() {
-        enabled.set(false);
+        set(false);
     }
 
     public void set(boolean value) {
-        enabled.set(value);
+        if (enabled.getAndSet(value) != value) {
+            if (value) {
+                LOG.info("Message level encryption switched ON");
+            } else {
+                LOG.warn("Message level encryption switched OFF: outbound payloads now go out in clear");
+            }
+        }
     }
+
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(MleSwitch.class);
 
     @Override
     public boolean getAsBoolean() {

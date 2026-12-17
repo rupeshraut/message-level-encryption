@@ -13,6 +13,7 @@ dependencies {
     compileOnly("org.springframework:spring-jms")
     compileOnly("org.springframework.boot:spring-boot-autoconfigure")
 
+    testImplementation(testFixtures(project(":core")))
     testImplementation(platform(libs.spring.boot.dependencies))
     testImplementation("jakarta.jms:jakarta.jms-api")
     testImplementation("org.springframework:spring-jms")
