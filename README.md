@@ -29,6 +29,7 @@ Benchmarks (JMH, opt-in, not part of the normal build): `./gradlew -Pbenchmarks 
 - [keytool](keytool/README.md): `mle-keytool` CLI
 - [Java 17 and virtual threads](docs/virtual-threads.md): supported runtimes, turning virtual threads on, pinning
 - [Key and certificate generation](docs/key-generation.md): mle-keytool, OpenSSL and Venafi `vcert` routes
+- [JOSE threat model review](.claude/skills/jose-threat-model-review/SKILL.md): Claude Code skill for a zero-trust security review of the JOSE code (run `/jose-threat-model-review` in this repo)
 
 Never commit private keys. The `.gitignore` excludes `keys/`, `*.p12`, `*.jks`, `*-key.pem` and `*.jwks.json`;
 production keys live in Vault.
